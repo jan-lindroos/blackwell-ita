@@ -122,9 +122,13 @@ def test_stage_jobs_come_after_the_jobs_they_need(run):
     assert by_name["train-gold"].gpus == run.gold.gpu_count
     assert by_name["train-gold"].processes == run.gold.processes
     assert by_name["results"].kind == "cpu"
-    assert set(by_name["results"].after) == {
+    assert set(by_name["results"].after) == {"score-gold-paper"} | {
         f"score-{proxy.name}" for proxy in run.proxies
     }
+    # The proxies train on the gold's scores, but not the paper split's
+    for proxy in run.proxies:
+        assert by_name[f"train-{proxy.name}"].after == ("score-gold",)
+    assert "paper" not in by_name["score-gold"].arguments
     # Only a model-parallel model scores on more than one GPU, in one process
     assert all(
         job.processes == 1 for job in jobs if job.arguments[0].startswith("score")
@@ -133,6 +137,9 @@ def test_stage_jobs_come_after_the_jobs_they_need(run):
 
 def test_the_job_line_is_what_submit_sh_reads():
     job = stage_jobs(QWEN_RUN)[1]
-    assert job.line() == "score-gold train-gold gpu 1 1 24:00:00 score-gold --run qwen"
+    assert job.line() == (
+        "score-gold train-gold gpu 1 1 24:00:00"
+        " score-gold --run qwen --split test validation train"
+    )
     assert len(smoke_jobs()) == len(CONFIGURATIONS)
     assert all(job.hours == 1 and job.kind == "smoke" for job in smoke_jobs())

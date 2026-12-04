@@ -9,14 +9,25 @@ def test_read_complete_tensors_names_the_command_that_fills_the_gap(monkeypatch)
     monkeypatch.setattr(
         pipeline,
         "download_tensors",
-        lambda *arguments: {"q1": np.zeros(1), "q3": np.ones(1)},
+        lambda *arguments: ({"q1": np.zeros(1), "q3": np.ones(1)}, {"gold": "a"}),
     )
     assert list(
-        pipeline.read_complete_tensors("gold_test.npz", "prefix", ["q3"], "x")
+        pipeline.read_complete_tensors(
+            "gold_test.npz", "prefix", ["q3"], "x", {"gold": "a"}
+        )
     ) == ["q3"]
     with pytest.raises(pipeline.MissingInputError, match="1 of 2 pools.*score-gold"):
         pipeline.read_complete_tensors(
-            "gold_test.npz", "prefix", ["q1", "q2"], "score-gold --run gemma"
+            "gold_test.npz",
+            "prefix",
+            ["q1", "q2"],
+            "score-gold --run gemma",
+            {"gold": "a"},
+        )
+    # Scores from a gold since retrained are not used, however complete
+    with pytest.raises(pipeline.MissingInputError, match="other models"):
+        pipeline.read_complete_tensors(
+            "gold_test.npz", "prefix", ["q3"], "x", {"gold": "b"}
         )
 
 

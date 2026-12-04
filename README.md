@@ -60,8 +60,8 @@ one GPU, or the CPU. `src/blackwell_ita/distributed.py` makes that choice.
 | `score-proxy` | One proxy's preferences on the test and paper pools                                              | GPU                      |
 | `results`     | Result tables for one split (`--split test` or `paper`), uploaded and printed                    | CPU only                 |
 | `rob`         | RoB sweep over local proxy and gold NPZs, written as CSV to stdout                               | CPU only, no hub access  |
-| `prefetch`    | Caches a run's model weights and hub files, for jobs without internet                            | Internet                 |
-| `push`        | Uploads what offline jobs wrote to `$BLACKWELL_ITA_LOCAL_HUB`                                     | Internet                 |
+| `prefetch`    | Caches every run's model weights and hub files, for jobs without internet                        | Internet                 |
+| `push`        | Uploads what offline jobs wrote to `$BLACKWELL_ITA_LOCAL_HUB`, prefetches, then removes it there | Internet                 |
 | `jobs`        | A run's Slurm jobs, or the smoke jobs, one a line, for `slurm/submit.sh`                         | Nothing                  |
 | `smoke`       | A few full-length training steps and a scoring batch for one model, measuring GPU memory         | GPU                      |
 
@@ -73,11 +73,39 @@ Biases (`wandb login`).
 
 Each command skips work whose output is already on the hub, so a stopped
 command resumes where it left off when rerun. Training saves its full state
-(weights, AdamW state, step, best weights so far) to local disk at every
-validation, under `$BLACKWELL_ITA_STATE_DIR` (default
+(weights, AdamW state, random number generators, step, best weights so far)
+to local disk at every validation, under `$BLACKWELL_ITA_STATE_DIR` (default
 `~/.cache/blackwell-ita/training-state`), and resumes from it; the state is
 deleted once the checkpoint is uploaded. `data` never regenerates the
 candidate pools once they are uploaded.
+
+**Provenance.** Every trained model has an identity: a hash of its
+configuration and of the identities of the models whose labels it learned
+from (a proxy's gold), then a hash of its weights. The checkpoint and its
+metrics record it. Every score file, metrics table and result table records
+the identities of the models it came from, and is rebuilt from scratch, never
+reused or added to, when they no longer match. A proxy trained on an older
+gold's labels counts as untrained. Resumable training state records the
+configuration hash and is discarded, with a message, when it no longer
+matches. Settings that only say how a job runs (`micro_batch_size`,
+`sharding`, `gpu_count`, `scoring_batch_size`, the state save interval)
+are left out of the hash, so changing them after a smoke test keeps a
+model and its state. Files from before identities were recorded count as
+current only alongside models from before then too.
+
+**Retraining** a model from scratch: delete its checkpoint and metrics from
+the hub, then rerun the pipeline (on Sulis: `slurm/prefetch.sh`, then
+`slurm/submit.sh`). Everything downstream of it, scores, proxies and
+results, rebuilds by itself. For example, for the `qwen` run's gold:
+
+```sh
+hf repos delete-files blackwell-ita/reward-models \
+    habermas-qwen-gold/qwen3_4b_pairwise_gold.pt \
+    habermas-qwen-gold/qwen3_4b_pairwise_gold_metrics.parquet
+```
+
+Changing a setting a model learns from, in `runs.py`, retrains it the same
+way, with nothing to delete.
 
 ## Artifacts on the hub
 
@@ -121,6 +149,13 @@ upload a job makes lands instead in a local mirror of the hub,
 the mirror, and syncs the offline wandb runs, from the login node. One path
 for everything, and nothing is lost if the network or the hub is down.
 
+A file in the mirror hides the hub's copy, so `push.sh` empties the mirror
+of what it uploaded, after refreshing the cache from the hub: from then on
+jobs read the hub's copy, and any later change to it, from the cache. The
+cache only knows the hub as of its last refresh, so rerun `prefetch.sh`
+after anything changes on the hub from elsewhere. It always fetches both
+runs' files: offline, a file the last refresh skipped reads as missing.
+
 **Memory**, at 2048 tokens (the arithmetic is in `src/blackwell_ita/runs.py`;
 the smoke jobs measure it):
 
@@ -148,15 +183,14 @@ On a login node:
 git clone <this repository> blackwell-ita && cd blackwell-ita
 echo 'export SULIS_ACCOUNT=suxxx-yourproject' >> ~/.bashrc && source ~/.bashrc
 bash slurm/setup.sh                 # uv, the environment, hf and wandb logins
-bash slurm/prefetch.sh gemma qwen   # ~75 GB of weights, plus the data
+bash slurm/prefetch.sh              # ~75 GB of weights, plus the data
 ```
 
 Everything goes under `~/blackwell-ita-work` unless `BLACKWELL_ITA_WORK` says
 otherwise. The hub must already hold the shared data (`blackwell-ita data`,
-which needs the Claude API, so run it elsewhere). A configuration whose
-checkpoint is already on the hub is not retrained: delete the old checkpoint
-first for a fresh retrain. Rerun `prefetch.sh` after anything changes on the
-hub from elsewhere.
+which needs the Claude API, so run it elsewhere). A model whose checkpoint is
+already on the hub, trained with its current settings, is not retrained; see
+Retraining above.
 
 ### Smoke test
 
@@ -173,6 +207,8 @@ Each model gets a `train` and a `score` row. Check:
   too old for the CUDA 12.6 build of torch: point `[tool.uv.sources]` in
   `pyproject.toml` at an older wheel index (`cu124` matches Sulis's own
   PyTorch module), `uv lock`, and rerun `setup.sh`.
+- The log's `CPUs available` line shows 42 per GPU, the job's CPUs as seen
+  from inside its `srun` step.
 - `peak_gib_per_gpu` stays below about 36 on every GPU, leaving headroom on
   the 40 GB cards for fragmentation and for longer evaluation batches. If a
   `train` row is too high, halve that model's `micro_batch_size` in
@@ -195,7 +231,9 @@ squeue --me
 bash slurm/push.sh           # after the results jobs, or any time to share progress
 ```
 
-`submit.sh` prints each job's ID; its log is
+`score-gold` scores the train, validation and test pools the proxies train
+on and are tested on; `score-gold-paper` scores the paper split alongside the
+proxies, for `results` only. `submit.sh` prints each job's ID; its log is
 `~/blackwell-ita-work/logs/<run>-<stage>-<job id>.out`, and the `results`
 log ends with the result tables. If a job fails, the jobs after it never
 start: `scancel` them, fix the cause, and run `submit.sh` again. For the

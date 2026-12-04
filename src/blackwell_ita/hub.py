@@ -4,9 +4,19 @@ Where compute nodes have no internet, as assumed on Sulis, set
 ``$BLACKWELL_ITA_LOCAL_HUB`` to a directory and ``HF_HUB_OFFLINE=1``. Uploads
 then land in that directory, laid out as ``<repository>/<prefix>/<file>``,
 and reads look there first, then in the Hugging Face cache that ``prefetch``
-filled. ``push``, run where there is internet, uploads the directory.
+filled. ``push``, run where there is internet, uploads the directory, then
+refreshes the cache and removes what it uploaded, so the hub's copy, and any
+later change to it, is what jobs read from then on.
+
+Every artifact derived from a trained model records that model's identity,
+its provenance, as a JSON object of model name to identity: in an npz under
+``PROVENANCE_KEY``, in a parquet file in its metadata. An artifact whose
+provenance does not match the current models is rebuilt from scratch, never
+reused or added to. An artifact or model from before provenance was recorded
+reads as ``UNRECORDED``, so it stays usable only alongside other such models.
 """
 
+import json
 import os
 import shutil
 import tempfile
@@ -27,8 +37,8 @@ ARTIFACTS_REPOSITORY = "blackwell-ita/artifacts"
 REWARD_MODELS_REPOSITORY = "blackwell-ita/reward-models"
 DATASET_REPOSITORIES = {ARTIFACTS_REPOSITORY}
 LOCAL_HUB_VARIABLE = "BLACKWELL_ITA_LOCAL_HUB"
-# Resumable training state stays out of prefetches
-TRAINING_STATE_PATTERNS = ["*_training_state.pt", "*_resume_state.pt"]
+PROVENANCE_KEY = "__provenance__"
+UNRECORDED = "unrecorded"
 # Model files a reward model never loads; Llama ships a second copy in original/
 UNUSED_MODEL_FILES = [
     "*.bin",
@@ -120,12 +130,33 @@ def upload_hub_file(repository_id: str, local_path: Path, prefix: str) -> None:
     )
 
 
+def is_current(recorded: dict[str, str], provenance: dict[str, str]) -> bool:
+    """Whether an artifact that recorded ``recorded`` came from these models."""
+    return all(
+        recorded.get(name, UNRECORDED) == identity
+        for name, identity in provenance.items()
+    )
+
+
+def recorded_provenance(dataframe: pd.DataFrame) -> dict[str, str]:
+    """The provenance a parquet file was uploaded with, empty if none."""
+    return json.loads(dataframe.attrs.get("provenance", "{}"))
+
+
 def upload_dataframe(
-    repository_id: str, filename: str, dataframe: pd.DataFrame, prefix: str
+    repository_id: str,
+    filename: str,
+    dataframe: pd.DataFrame,
+    prefix: str,
+    provenance: dict[str, str] | None = None,
 ) -> None:
-    """Upload ``dataframe`` as parquet under ``prefix``."""
+    """Upload ``dataframe`` as parquet under ``prefix``, recording ``provenance``."""
     with tempfile.TemporaryDirectory() as temporary_directory:
         local_path = Path(temporary_directory) / filename
+        dataframe = dataframe.copy()
+        dataframe.attrs = (
+            {} if provenance is None else {"provenance": json.dumps(provenance)}
+        )
         dataframe.to_parquet(local_path)
         upload_hub_file(repository_id, local_path, prefix)
 
@@ -136,37 +167,57 @@ def read_hub_dataframe(repository_id: str, filename: str, prefix: str) -> pd.Dat
 
 
 def ensure_hub_dataframe(
-    repository_id: str, filename: str, prefix: str, build: Callable[[], pd.DataFrame]
+    repository_id: str,
+    filename: str,
+    prefix: str,
+    build: Callable[[], pd.DataFrame],
+    provenance: dict[str, str] | None = None,
 ) -> pd.DataFrame:
-    """Build and upload ``filename`` unless the hub has it, then read it back."""
-    if not hub_file_exists(repository_id, filename, prefix):
-        upload_dataframe(repository_id, filename, build(), prefix)
+    """Build and upload ``filename`` unless the hub has it, then read it back.
+
+    With ``provenance``, a file built from other models is rebuilt.
+    """
+    if hub_file_exists(repository_id, filename, prefix):
+        dataframe = read_hub_dataframe(repository_id, filename, prefix)
+        if provenance is None or is_current(recorded_provenance(dataframe), provenance):
+            return dataframe
+        print(f"{prefix}/{filename} was built from other models: rebuilding it")
+    upload_dataframe(repository_id, filename, build(), prefix, provenance)
     return read_hub_dataframe(repository_id, filename, prefix)
 
 
-def push_local_hub() -> list[str]:
-    """Upload everything in the local hub, one commit per repository.
+def push_local_hub(refresh_cache: Callable[[], None]) -> list[str]:
+    """Upload everything in the local hub, one commit per repository, then
+    call ``refresh_cache`` and remove the uploaded files from the local hub.
 
-    Returns the repositories pushed. Unchanged files cost nothing, so this
-    is safe to repeat; the local copies stay, as reads still prefer them.
+    Reads prefer the local hub, so a file left there would hide any later
+    change to the hub's copy. The cache is refreshed first so that an
+    offline job never finds a file in neither place. A file a job rewrote
+    during the push stays, for the next push. Returns the files pushed.
     """
     directory = local_hub()
     if directory is None:
         raise RuntimeError(f"${LOCAL_HUB_VARIABLE} is not set")
-    pushed = []
+    pushed_files = {
+        path: path.stat().st_mtime_ns
+        for repository_id in [ARTIFACTS_REPOSITORY, REWARD_MODELS_REPOSITORY]
+        for path in (directory / repository_id).rglob("*")
+        if path.is_file() and path.suffix != ".partial"
+    }
     for repository_id in [ARTIFACTS_REPOSITORY, REWARD_MODELS_REPOSITORY]:
-        repository_directory = directory / repository_id
-        if not repository_directory.is_dir():
-            continue
-        HfApi().upload_folder(
-            folder_path=repository_directory,
-            repo_id=repository_id,
-            repo_type=repository_type(repository_id),
-            ignore_patterns=["*.partial"],
-            commit_message="Push results computed offline",
-        )
-        pushed.append(repository_id)
-    return pushed
+        if any(path.is_relative_to(directory / repository_id) for path in pushed_files):
+            HfApi().upload_folder(
+                folder_path=directory / repository_id,
+                repo_id=repository_id,
+                repo_type=repository_type(repository_id),
+                ignore_patterns=["*.partial"],
+                commit_message="Push results computed offline",
+            )
+    refresh_cache()
+    for path, modified in pushed_files.items():
+        if path.stat().st_mtime_ns == modified:
+            path.unlink()
+    return sorted(str(path.relative_to(directory)) for path in pushed_files)
 
 
 def prefetch(encoder_names: list[str], prefixes: dict[str, list[str]]) -> None:
@@ -181,5 +232,4 @@ def prefetch(encoder_names: list[str], prefixes: dict[str, list[str]]) -> None:
             repository_id,
             repo_type=repository_type(repository_id),
             allow_patterns=[f"{prefix}/*" for prefix in repository_prefixes],
-            ignore_patterns=TRAINING_STATE_PATTERNS,
         )

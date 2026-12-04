@@ -1,11 +1,9 @@
 #!/bin/bash
-# Login node only, and downloads only: caches the weights of every model a
-# run trains and the hub files its stages read, as the jobs run offline.
-#     bash slurm/prefetch.sh gemma qwen
+# Login node only, and downloads only: caches the weights of every model the
+# runs train and the hub files their stages read, as the jobs run offline.
+#     bash slurm/prefetch.sh
 set -euo pipefail
 source "$(dirname "$0")/env.sh"
 
-for run in "${@:?usage: slurm/prefetch.sh gemma|qwen ...}"; do
-    blackwell-ita prefetch --run "$run"
-done
+blackwell-ita prefetch
 du -sh "$HF_HOME"

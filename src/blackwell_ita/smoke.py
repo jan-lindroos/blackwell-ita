@@ -7,6 +7,7 @@ every GPU and the time each part takes.
 """
 
 import gc
+import os
 import statistics
 import time
 from pathlib import Path
@@ -122,9 +123,16 @@ def smoke_train(
         state_path.parent.mkdir(parents=True, exist_ok=True)
     placement.barrier()
     started = time.perf_counter()
-    save_training_state(state_path, placement, model, optimizer, None, {"step": steps})
+    save_training_state(
+        state_path,
+        placement,
+        model,
+        optimizer,
+        None,
+        {"identity": "smoke", "step": steps},
+    )
     saved = time.perf_counter()
-    load_training_state(state_path, placement, model, optimizer)
+    load_training_state(state_path, placement, model, optimizer, "smoke")
     loaded = time.perf_counter()
     if placement.is_main:
         state_path.unlink()
@@ -191,6 +199,9 @@ def smoke_test(
 ) -> list[dict] | None:
     """Train and score ``configuration`` briefly, appending a row per phase to
     ``output`` as tab-separated values. Returns the rows on rank 0."""
+    # From inside the job step, which since Slurm 22.05 only gets the job's
+    # CPUs if SRUN_CPUS_PER_TASK passes them on
+    print(f"{len(os.sched_getaffinity(0))} CPUs available")
     placement = training_placement(configuration)
     common = {
         "configuration": configuration.name,

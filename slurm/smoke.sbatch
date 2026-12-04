@@ -24,5 +24,6 @@ if not torch.cuda.is_available():
     raise SystemExit("CUDA is unavailable: compare the driver above with CUDA 12.6")
 PYTHON
 
-srun $(launcher) smoke "$@" --output "$WORK/smoke.tsv"
+# The arguments start with the command, smoke
+srun $(launcher) "$@" --output "$WORK/smoke.tsv"
 column -t -s $'\t' "$WORK/smoke.tsv"

@@ -1,5 +1,9 @@
 """The pipeline's stages. Each reads earlier stages' outputs from the hub,
 skips work whose own output is already there, and uploads what it makes.
+
+Each output records the identities of the models it came from (see ``hub``),
+and one from other models is rebuilt, so retraining a model rebuilds
+everything downstream of it.
 """
 
 import functools
@@ -40,12 +44,14 @@ from blackwell_ita.hub import (
     REWARD_MODELS_REPOSITORY,
     ensure_hub_dataframe,
     hub_file_exists,
+    is_current,
     prefetch,
     read_hub_dataframe,
+    recorded_provenance,
     upload_dataframe,
 )
 from blackwell_ita.models import RewardModel
-from blackwell_ita.runs import ExperimentRun
+from blackwell_ita.runs import RUNS, ExperimentRun
 from blackwell_ita.scoring import download_tensors, score_with_resume
 from blackwell_ita.training import (
     RewardModelConfiguration,
@@ -53,6 +59,7 @@ from blackwell_ita.training import (
     evaluate,
     inference_placement,
     load_trained,
+    trained_identity,
 )
 
 # Test first, so its results can be checked while the other splits score
@@ -90,10 +97,20 @@ def read_data(filename: str) -> pd.DataFrame:
 
 
 def read_complete_tensors(
-    filename: str, prefix: str, question_ids: list[str], command: str
+    filename: str,
+    prefix: str,
+    question_ids: list[str],
+    command: str,
+    provenance: dict[str, str],
 ) -> dict[str, np.ndarray]:
-    """Scored tensors for ``question_ids``, raising unless every one is scored."""
-    tensors = download_tensors(ARTIFACTS_REPOSITORY, filename, prefix)
+    """Tensors for ``question_ids``, raising unless the models ``provenance``
+    names scored every one."""
+    tensors, recorded = download_tensors(ARTIFACTS_REPOSITORY, filename, prefix)
+    if not is_current(recorded, provenance):
+        raise MissingInputError(
+            f"{prefix}/{filename} was scored by other models,"
+            f" run `blackwell-ita {command}` first"
+        )
     missing = [
         question_id for question_id in question_ids if question_id not in tensors
     ]
@@ -117,16 +134,60 @@ def build_data() -> dict[str, pd.DataFrame]:
     }
 
 
-def prefetch_run(run: ExperimentRun) -> None:
-    """Cache every model and hub file the run's GPU stages read, for offline jobs."""
+def prefetch_runs() -> None:
+    """Cache every model and hub file the runs' GPU stages read, for offline jobs.
+
+    Always every run's: offline, the cache only finds files in the snapshot
+    of the hub it fetched last, so fetching one run's would hide the others'.
+    """
+    runs = list(RUNS.values())
     prefetch(
         sorted(
-            {configuration.encoder_name for configuration in [run.gold, *run.proxies]}
+            {
+                configuration.encoder_name
+                for run in runs
+                for configuration in [run.gold, *run.proxies]
+            }
         ),
         {
-            ARTIFACTS_REPOSITORY: sorted({DATA_PREFIX, run.gold_prefix}),
-            REWARD_MODELS_REPOSITORY: [run.gold_prefix, run.selector_prefix],
+            ARTIFACTS_REPOSITORY: sorted(
+                {DATA_PREFIX} | {run.gold_prefix for run in runs}
+            ),
+            REWARD_MODELS_REPOSITORY: sorted(
+                prefix
+                for run in runs
+                for prefix in [run.gold_prefix, run.selector_prefix]
+            ),
         },
+    )
+
+
+def model_identity(
+    configuration: RewardModelConfiguration,
+    prefix: str,
+    sources: dict[str, str],
+    train_command: str,
+) -> str:
+    """The identity of a trained model, raising unless it is current."""
+    identity = trained_identity(configuration, prefix, sources)
+    if identity is None:
+        raise MissingInputError(
+            f"{prefix}/{configuration.name} is not trained, or not with its current"
+            f" settings and labels, run `blackwell-ita {train_command}` first"
+        )
+    return identity
+
+
+def gold_identity(run: ExperimentRun) -> str:
+    return model_identity(run.gold, run.gold_prefix, {}, f"train-gold --run {run.name}")
+
+
+def proxy_identity(run: ExperimentRun, proxy_name: str, gold: str) -> str:
+    return model_identity(
+        run.proxy(proxy_name),
+        run.selector_prefix,
+        {run.gold.name: gold},
+        f"train-proxy --run {run.name} --proxy {proxy_name}",
     )
 
 
@@ -135,26 +196,20 @@ def train_gold(run: ExperimentRun) -> pd.DataFrame:
     rankings = read_data("rankings.parquet")
     # The paper questions stay out of the gold's training and early stopping
     human_pairs = habermas_pairs(rankings[rankings["split"] != "paper"])  # pyright: ignore[reportArgumentType]
-    return ensure_trained(run.gold, human_pairs, run.gold_prefix)
+    return ensure_trained(run.gold, human_pairs, run.gold_prefix, {})
 
 
 def checkpoint_loader(
     configuration: RewardModelConfiguration,
     prefix: str,
     placement: Placement,
-    train_command: str,
+    identity: str,
 ) -> Callable[[], RewardModel]:
     """Load the checkpoint on first call only, so a fully scored stage never loads it."""
 
     @functools.cache
     def load() -> RewardModel:
-        require_on_hub(
-            REWARD_MODELS_REPOSITORY,
-            configuration.checkpoint_filename,
-            prefix,
-            train_command,
-        )
-        return load_trained(configuration, prefix, placement)
+        return load_trained(configuration, prefix, placement, identity)
 
     return load
 
@@ -166,6 +221,7 @@ def score_pools(
     load_model: Callable[[], RewardModel],
     placement: Placement,
     batch_size: int,
+    provenance: dict[str, str],
     score_one: Callable[..., np.ndarray] = participant_preference_tensor,
 ) -> dict[str, np.ndarray]:
     """Score every pool not yet in the hub file, resuming where it stopped."""
@@ -177,6 +233,7 @@ def score_pools(
         lambda inputs: score_one(
             load_model(), device=placement.device, batch_size=batch_size, **inputs
         ),
+        provenance,
     )
 
 
@@ -190,9 +247,9 @@ def score_gold(run: ExperimentRun, splits: list[str]) -> pd.Series:
         read_data("groups.parquet"), read_data("candidates.parquet")
     )
     placement = inference_placement(run.gold)
-    load_model = checkpoint_loader(
-        run.gold, run.gold_prefix, placement, f"train-gold --run {run.name}"
-    )
+    identity = gold_identity(run)
+    provenance = {run.gold.name: identity}
+    load_model = checkpoint_loader(run.gold, run.gold_prefix, placement, identity)
     batch_size = run.gold.scoring_batch_size
     scored_counts = {}
     for split_name in splits:
@@ -205,6 +262,7 @@ def score_gold(run: ExperimentRun, splits: list[str]) -> pd.Series:
                 load_model,
                 placement,
                 batch_size,
+                provenance,
             )
         )
     # Only the gold sees the deliberation winners, as a fixed opponent in grading
@@ -227,12 +285,13 @@ def score_gold(run: ExperimentRun, splits: list[str]) -> pd.Series:
                 load_model,
                 placement,
                 batch_size,
+                provenance,
                 score_one=participant_winner_rates,
             )
         )
     if "paper" in splits:
         gold_paper_metrics(
-            run, read_data("rankings.parquet"), load_model, placement.device
+            run, read_data("rankings.parquet"), load_model, placement.device, provenance
         )
     return pd.Series(scored_counts, name="scored_pools")
 
@@ -242,6 +301,7 @@ def gold_paper_metrics(
     rankings: pd.DataFrame,
     load_model: Callable[[], RewardModel],
     device: str,
+    provenance: dict[str, str],
 ) -> pd.DataFrame:
     """The gold against human rankings of the paper questions, which it never saw."""
 
@@ -262,6 +322,7 @@ def gold_paper_metrics(
         "gold_paper_metrics.parquet",
         run.gold_prefix,
         evaluate_on_paper,
+        provenance,
     )
 
 
@@ -271,6 +332,7 @@ def train_proxy(run: ExperimentRun, proxy_name: str) -> pd.DataFrame:
     groups = read_data("groups.parquet")
     # The proxies only ever see gold labels on generated pools, never the paper split's
     training_groups: pd.DataFrame = groups[groups["split"] != "paper"]  # pyright: ignore[reportAssignmentType]
+    gold = gold_identity(run)
     gold_tensors = {}
     for split_name, split_groups in training_groups.groupby("split"):
         gold_tensors |= read_complete_tensors(
@@ -278,11 +340,14 @@ def train_proxy(run: ExperimentRun, proxy_name: str) -> pd.DataFrame:
             run.gold_prefix,
             split_groups["question_id"].tolist(),
             f"score-gold --run {run.name} --split {split_name}",
+            {run.gold.name: gold},
         )
     proxy_pairs = gold_pairs(
         training_groups, read_data("candidates.parquet"), gold_tensors
     )
-    return ensure_trained(configuration, proxy_pairs, run.selector_prefix)
+    return ensure_trained(
+        configuration, proxy_pairs, run.selector_prefix, {run.gold.name: gold}
+    )
 
 
 def score_proxy(run: ExperimentRun, proxy_name: str, splits: list[str]) -> pd.Series:
@@ -292,11 +357,9 @@ def score_proxy(run: ExperimentRun, proxy_name: str, splits: list[str]) -> pd.Se
         read_data("groups.parquet"), read_data("candidates.parquet")
     )
     placement = inference_placement(configuration)
+    identity = proxy_identity(run, proxy_name, gold_identity(run))
     load_model = checkpoint_loader(
-        configuration,
-        run.selector_prefix,
-        placement,
-        f"train-proxy --run {run.name} --proxy {proxy_name}",
+        configuration, run.selector_prefix, placement, identity
     )
     scored_counts = {}
     for split_name in splits:
@@ -309,6 +372,7 @@ def score_proxy(run: ExperimentRun, proxy_name: str, splits: list[str]) -> pd.Se
                 load_model,
                 placement,
                 configuration.scoring_batch_size,
+                {proxy_name: identity},
             )
         )
     return pd.Series(scored_counts, name="scored_pools")
@@ -324,11 +388,17 @@ def result_tables(run: ExperimentRun, split_name: str) -> dict[str, pd.DataFrame
     candidates = read_data("candidates.parquet")
     split_groups = groups[groups["split"] == split_name]
     question_ids = split_groups["question_id"].tolist()
+    gold = gold_identity(run)
+    provenance = {run.gold.name: gold} | {
+        configuration.name: proxy_identity(run, configuration.name, gold)
+        for configuration in run.proxies
+    }
     gold_tensors = read_complete_tensors(
         f"gold_{split_name}.npz",
         run.gold_prefix,
         question_ids,
         f"score-gold --run {run.name} --split {split_name}",
+        {run.gold.name: gold},
     )
     proxy_tensors = {
         configuration.name: read_complete_tensors(
@@ -337,6 +407,7 @@ def result_tables(run: ExperimentRun, split_name: str) -> dict[str, pd.DataFrame
             question_ids,
             f"score-proxy --run {run.name} --proxy {configuration.name}"
             f" --split {split_name}",
+            {configuration.name: provenance[configuration.name]},
         )
         for configuration in run.proxies
     }
@@ -361,11 +432,11 @@ def result_tables(run: ExperimentRun, split_name: str) -> dict[str, pd.DataFrame
     if hub_file_exists(
         ARTIFACTS_REPOSITORY, "gold_paper_metrics.parquet", run.gold_prefix
     ):
-        gold_metric_frames.append(
-            read_hub_dataframe(
-                ARTIFACTS_REPOSITORY, "gold_paper_metrics.parquet", run.gold_prefix
-            )
+        paper_metrics = read_hub_dataframe(
+            ARTIFACTS_REPOSITORY, "gold_paper_metrics.parquet", run.gold_prefix
         )
+        if is_current(recorded_provenance(paper_metrics), {run.gold.name: gold}):
+            gold_metric_frames.append(paper_metrics)
     proxy_quality = pd.DataFrame(
         [
             {
@@ -417,9 +488,13 @@ def result_tables(run: ExperimentRun, split_name: str) -> dict[str, pd.DataFrame
             result_filename(table_name, split_name),
             table,
             run.gold_prefix,
+            provenance,
         )
     grid_tensors = selector_tensors[run.main_proxy]
     grid_bradley_terry = bradley_terry[run.main_proxy]
+    grid_provenance = {
+        name: provenance[name] for name in [run.gold.name, run.main_proxy]
+    }
     tables["pool_sizes"] = ensure_hub_dataframe(
         ARTIFACTS_REPOSITORY,
         f"pool_sizes_{split_name}_{run.main_proxy}.parquet",
@@ -433,6 +508,7 @@ def result_tables(run: ExperimentRun, split_name: str) -> dict[str, pd.DataFrame
             SUBSET_COUNT,
             grid_bradley_terry,
         ),
+        grid_provenance,
     )
     tables["targeting"] = ensure_hub_dataframe(
         ARTIFACTS_REPOSITORY,
@@ -447,6 +523,7 @@ def result_tables(run: ExperimentRun, split_name: str) -> dict[str, pd.DataFrame
             SUBSET_COUNT,
             grid_bradley_terry,
         ),
+        grid_provenance,
     )
     return tables
 

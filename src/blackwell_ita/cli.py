@@ -111,13 +111,14 @@ def build_parser() -> argparse.ArgumentParser:
         default="test",
         help="The test split during development, the paper split once the analysis is frozen",
     )
-    prefetch = subcommands.add_parser(
-        "prefetch",
-        help="Cache the run's models and hub files for offline jobs (login node)",
-    )
-    add_run_argument(prefetch)
     subcommands.add_parser(
-        "push", help="Upload the local hub ($BLACKWELL_ITA_LOCAL_HUB) to the hub"
+        "prefetch",
+        help="Cache every run's models and hub files for offline jobs (login node)",
+    )
+    subcommands.add_parser(
+        "push",
+        help="Upload the local hub ($BLACKWELL_ITA_LOCAL_HUB), prefetch, then"
+        " empty the local hub of what was uploaded (login node)",
     )
     jobs = subcommands.add_parser(
         "jobs", help="The Slurm jobs for a run's stages, or the smoke jobs, one a line"
@@ -217,18 +218,22 @@ def run_rob(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
         parser.error(f"Gold NPZ not found at {args.gold}")
     writer = csv.writer(sys.stdout, lineterminator="\n")
     with ExitStack() as files:
-        proxy = files.enter_context(np.load(args.proxy, allow_pickle=False))
+        proxy_file = files.enter_context(np.load(args.proxy, allow_pickle=False))
+        # The scores' provenance is not a question
+        proxy = {
+            key: proxy_file[key]
+            for key in proxy_file.files
+            if key != hub.PROVENANCE_KEY
+        }
         gold = files.enter_context(np.load(args.gold, allow_pickle=False))
         budgets = (
             files.enter_context(np.load(args.epsilon_file, allow_pickle=False))
             if args.epsilon_file
             else args.epsilon
         )
-        if not proxy.files or (
-            args.question is not None and args.question not in proxy.files
-        ):
+        if not proxy or (args.question is not None and args.question not in proxy):
             parser.error("No matching question in the proxy NPZ")
-        questions = [args.question] if args.question is not None else proxy.files
+        questions = [args.question] if args.question is not None else list(proxy)
         missing = sorted(set(questions).difference(gold.files))
         if missing:
             parser.error(f"Gold NPZ lacks a matching tensor for {missing[0]!r}")
@@ -284,8 +289,12 @@ def run_command(
                 + f"\n{len(data['candidates'])} candidates,"
                 f" {len(data['winners'])} winners"
             )
+        case "prefetch":
+            pipeline.prefetch_runs()
+            return "cached every run's models and hub files"
         case "push":
-            return "\n".join(f"pushed {name}" for name in hub.push_local_hub())
+            pushed = hub.push_local_hub(pipeline.prefetch_runs)
+            return "\n".join(f"pushed {name}" for name in pushed)
         case "jobs":
             jobs = smoke_jobs() if args.smoke else stage_jobs(RUNS[args.run])
             return "\n".join(job.line() for job in jobs)
@@ -301,9 +310,6 @@ def run_command(
     if getattr(args, "proxy", None) not in [None, *proxy_names]:
         parser.error(f"run {run.name} has the proxies {', '.join(proxy_names)}")
     match args.command:
-        case "prefetch":
-            pipeline.prefetch_run(run)
-            return f"cached the {run.name} run's models and hub files"
         case "train-gold":
             return pipeline.train_gold(run)[METRIC_COLUMNS].to_string(index=False)
         case "score-gold":

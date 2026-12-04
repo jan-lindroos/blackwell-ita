@@ -6,6 +6,7 @@ import pandas as pd
 import pytest
 
 from blackwell_ita import cli, pipeline
+from blackwell_ita.runs import RUNS, smoke_jobs, stage_jobs
 
 
 def parse(*arguments: str):
@@ -107,7 +108,19 @@ def test_jobs_lists_one_line_per_stage(capsys):
     cli.main(["jobs", "--run", "gemma"])
     lines = capsys.readouterr().out.splitlines()
     assert lines[0] == "train-gold - gpu 3 1 48:00:00 train-gold --run gemma"
-    assert lines[-1].startswith("results score-qwen3_4b_bradley_terry,")
+    assert lines[-1].startswith(
+        "results score-gold-paper,score-qwen3_4b_bradley_terry,"
+    )
+
+
+def test_every_slurm_job_parses_as_the_sbatch_script_runs_it():
+    # submit.sh reads each line's arguments after the six job fields, and
+    # smoke.sbatch adds where to write the table
+    for job in [job for run in RUNS.values() for job in stage_jobs(run)] + smoke_jobs():
+        arguments = job.line().split()[6:]
+        if job.kind == "smoke":
+            arguments += ["--output", "smoke.tsv"]
+        assert cli.build_parser().parse_args(arguments).command == job.arguments[0]
 
 
 def test_only_rank_zero_prints(monkeypatch, capsys):

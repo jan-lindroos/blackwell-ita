@@ -35,6 +35,10 @@ job_environment() {
     export WANDB_MODE=offline
     export TOKENIZERS_PARALLELISM=false
     export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
+    # Since Slurm 22.05 srun no longer passes on the job's --cpus-per-task
+    if [ -n "${SLURM_CPUS_PER_TASK:-}" ]; then
+        export SRUN_CPUS_PER_TASK="$SLURM_CPUS_PER_TASK"
+    fi
 }
 
 # One process, or under torchrun one per GPU on this node

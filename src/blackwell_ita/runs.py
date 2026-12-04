@@ -199,6 +199,8 @@ def stage_jobs(run: ExperimentRun) -> list[StageJob]:
             (),
             ("train-gold", *run_argument),
         ),
+        # The proxies train on the gold's train and validation scores; only
+        # the results need the paper split's, so it scores alongside them
         StageJob(
             "score-gold",
             "gpu",
@@ -206,7 +208,16 @@ def stage_jobs(run: ExperimentRun) -> list[StageJob]:
             1,
             SCORE_HOURS,
             ("train-gold",),
-            ("score-gold", *run_argument),
+            ("score-gold", *run_argument, "--split", "test", "validation", "train"),
+        ),
+        StageJob(
+            "score-gold-paper",
+            "gpu",
+            scoring_gpus(run.gold),
+            1,
+            SCORE_HOURS,
+            ("train-gold",),
+            ("score-gold", *run_argument, "--split", "paper"),
         ),
     ]
     for proxy in run.proxies:
@@ -238,7 +249,7 @@ def stage_jobs(run: ExperimentRun) -> list[StageJob]:
             0,
             1,
             RESULTS_HOURS,
-            tuple(f"score-{proxy.name}" for proxy in run.proxies),
+            ("score-gold-paper", *(f"score-{proxy.name}" for proxy in run.proxies)),
             ("results", *run_argument),
         )
     )

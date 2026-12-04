@@ -19,6 +19,7 @@ bf16, a ``model_parallel`` one keeps its layer split.
 
 import os
 from dataclasses import dataclass
+from datetime import timedelta
 
 import torch
 import torch.distributed as torch_distributed
@@ -32,6 +33,9 @@ from torch.distributed.checkpoint.state_dict import (
 from torch.distributed.tensor import DTensor
 
 SHARDINGS = ("none", "fsdp", "model_parallel")
+# Rank 0 alone saves and loads the whole training state, ~64 GB for a 4B
+# model, while the other ranks wait in a collective; the default is 10 minutes
+COLLECTIVE_TIMEOUT = timedelta(hours=2)
 
 
 def choose_strategy(
@@ -105,6 +109,28 @@ class Placement:
     def device_map(self) -> str | None:
         """The ``from_pretrained`` device map, splitting layers evenly by size."""
         return "balanced" if self.strategy == "model_parallel" else None
+
+    @property
+    def cuda_devices(self) -> list[int]:
+        """The GPUs this process computes on."""
+        if self.device == "cpu":
+            return []
+        if self.strategy == "model_parallel":
+            return list(range(torch.cuda.device_count()))
+        return [self.local_rank]
+
+    def random_state(self) -> dict:
+        """This process's CPU and GPU random number generator states."""
+        return {
+            "cpu": torch.get_rng_state(),
+            "cuda": [torch.cuda.get_rng_state(device) for device in self.cuda_devices],
+        }
+
+    def set_random_state(self, state: dict) -> None:
+        """Restore what ``random_state`` returned, so dropout resumes exactly."""
+        torch.set_rng_state(state["cpu"])
+        for device, device_state in zip(self.cuda_devices, state["cuda"], strict=True):
+            torch.cuda.set_rng_state(device_state, device)
 
     def prepare_for_training[Model: torch.nn.Module](self, model: Model) -> Model:
         """Shard or move ``model``. A model-parallel model is already placed."""
@@ -266,7 +292,8 @@ def placement_for(sharding: str, training: bool) -> Placement:
         torch.cuda.set_device(local_rank)
     if not torch_distributed.is_initialized():
         torch_distributed.init_process_group(
-            "nccl" if torch.cuda.is_available() else "gloo"
+            "nccl" if torch.cuda.is_available() else "gloo",
+            timeout=COLLECTIVE_TIMEOUT,
         )
     return Placement(strategy, rank, world_size(), local_rank)
 

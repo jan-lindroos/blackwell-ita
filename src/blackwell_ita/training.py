@@ -1,3 +1,5 @@
+import hashlib
+import json
 import math
 import os
 import shutil
@@ -27,13 +29,15 @@ from blackwell_ita.distributed import (
     Placement,
     gradient_norm,
     placement_for,
+    shutdown,
 )
 from blackwell_ita.hub import (
     REWARD_MODELS_REPOSITORY,
+    UNRECORDED,
     download_hub_file,
     hub_file_exists,
-    local_hub,
     read_hub_dataframe,
+    recorded_provenance,
     upload_dataframe,
     upload_hub_file,
 )
@@ -42,10 +46,21 @@ from blackwell_ita.models import (
     RewardModel,
     load_reward_model,
     save_reward_model,
+    weights_digest,
 )
 
 WANDB_PROJECT = "blackwell-ita-reward-models"
 STATE_DIRECTORY_VARIABLE = "BLACKWELL_ITA_STATE_DIR"
+# Configuration fields that say how a job runs, not what the model learns,
+# so changing them, say after a smoke test, keeps a model and its state
+RUNTIME_FIELDS = {
+    "gradient_checkpointing",
+    "micro_batch_size",
+    "sharding",
+    "gpu_count",
+    "scoring_batch_size",
+    "checkpoint_interval_steps",
+}
 
 
 @dataclass(frozen=True)
@@ -105,13 +120,31 @@ class RewardModelConfiguration:
 
     @property
     def training_state_filename(self) -> str:
-        """Resumable mid-training state filename, locally and on the hub."""
+        """Resumable mid-training state filename, on local disk only."""
         return f"{self.name}_resume_state.pt"
 
     @property
     def metrics_filename(self) -> str:
         """Validation and test metrics filename on the hub."""
         return f"{self.name}_metrics.parquet"
+
+
+def training_key(
+    configuration: RewardModelConfiguration, sources: dict[str, str]
+) -> str:
+    """A short hash of what a training learns from: the configuration, less
+    ``RUNTIME_FIELDS``, and ``sources``, the identities of the models whose
+    labels it trains on. A trained model's identity is this key and a digest
+    of its weights; resumable state records the key alone.
+    """
+    settings = {
+        name: value
+        for name, value in asdict(configuration).items()
+        if name not in RUNTIME_FIELDS
+    }
+    return hashlib.sha256(
+        json.dumps([settings, sources], sort_keys=True).encode()
+    ).hexdigest()[:12]
 
 
 def gradient_accumulation(
@@ -206,10 +239,12 @@ def save_training_state(
     """Write everything needed to resume to ``path``, from rank 0.
 
     The weights and optimizer state are gathered whole, so the run can
-    resume on any number of GPUs. The file is replaced atomically, so a job
-    killed mid-write leaves the previous state intact. Collective.
+    resume on any number of GPUs; each rank's random number generators are
+    kept too. The file is replaced atomically, so a job killed mid-write
+    leaves the previous state intact. Collective.
     """
     model_state, optimizer_state = placement.full_state(model, optimizer)
+    random_states = placement.gather(placement.random_state())
     if placement.is_main:
         partial_path = path.with_name(path.name + ".partial")
         torch.save(
@@ -218,6 +253,7 @@ def save_training_state(
                 "optimizer": optimizer_state,
                 "best_model": best_state,
                 "progress": progress,
+                "random_states": random_states,
             },
             partial_path,
         )
@@ -230,28 +266,44 @@ def load_training_state(
     placement: Placement,
     model: torch.nn.Module,
     optimizer: torch.optim.Optimizer,
+    identity: str,
 ) -> tuple[dict | None, dict[str, torch.Tensor] | None]:
-    """Load the state at ``path`` into the model and optimizer, if it exists.
+    """Load the state at ``path`` into the model, optimizer and random number
+    generators, if it exists and was saved by the training ``identity`` names.
 
-    Returns the progress (on every rank) and the best weights (on rank 0),
-    both None when there is nothing to resume. Collective.
+    State another training saved is discarded, with a message, and training
+    starts afresh; the next save overwrites it. Returns the progress (on
+    every rank) and the best weights (on rank 0), both None when there is
+    nothing to resume. Collective.
     """
     saved_state = (
         torch.load(path, map_location="cpu", weights_only=True)
         if placement.is_main and path is not None and path.exists()
         else None
     )
-    progress = placement.broadcast(
-        None if saved_state is None else saved_state["progress"]
+    if saved_state is not None and saved_state["progress"]["identity"] != identity:
+        print(
+            f"discarding {path}: it was saved with other settings or labels"
+            f" ({saved_state['progress']['identity']}, now {identity})"
+        )
+        saved_state = None
+    resumed = placement.broadcast(
+        None
+        if saved_state is None
+        else (saved_state["progress"], saved_state["random_states"])
     )
-    if progress is None:
+    if resumed is None:
         return None, None
+    progress, random_states = resumed
     placement.load_full_state(
         model,
         saved_state["model"] if saved_state is not None else {},
         optimizer,
         saved_state["optimizer"] if saved_state is not None else {},
     )
+    # A run resumed on another number of processes cannot resume their streams
+    if len(random_states) == placement.world_size:
+        placement.set_random_state(random_states[placement.rank])
     return progress, None if saved_state is None else saved_state["best_model"]
 
 
@@ -269,8 +321,8 @@ def train_until_no_improvement(
     placement: Placement | None = None,
     micro_batch_size: int | None = None,
     state_path: Path | None = None,
+    state_identity: str = "",
     checkpoint_interval_steps: int | None = None,
-    after_save: Callable[[Path], None] | None = None,
     max_steps: int | None = None,
 ) -> float:
     """Train, validating every ``steps_per_round`` steps, until ``patience``
@@ -280,10 +332,10 @@ def train_until_no_improvement(
 
     Every step is one ``batch_size`` batch, split over the processes and
     their micro-batches. With ``state_path``, resumable state is saved there
-    at each validation and every ``checkpoint_interval_steps``; after each
-    validation's save it is passed to ``after_save``, to upload it. A state
-    already there is resumed from, continuing exactly as an uninterrupted
-    run would. Without ``placement`` it trains on the CPU.
+    at each validation and every ``checkpoint_interval_steps``, recording
+    ``state_identity``. A state already there with the same identity is
+    resumed from, continuing exactly as an uninterrupted run would. Without
+    ``placement`` it trains on the CPU.
     """
     if placement is None:
         placement = Placement("cpu")
@@ -299,15 +351,19 @@ def train_until_no_improvement(
         optimizer, lambda scheduler_step: min(1.0, (scheduler_step + 1) / warmup_steps)
     )
     # Fail in the first minute, not hours in, if the worst micro-batch does
-    # not fit. Gradient checkpointing only engages in training mode
+    # not fit. Gradient checkpointing only engages in training mode. Its
+    # dropout draws random numbers, so resuming restores them afterwards
     model.train()
     model.compute_loss(
         longest_batch(train_dataset, batch_size // part_count), placement.device
     ).backward()
     optimizer.zero_grad(set_to_none=True)
-    progress, best_state = load_training_state(state_path, placement, model, optimizer)
+    progress, best_state = load_training_state(
+        state_path, placement, model, optimizer, state_identity
+    )
     if progress is None:
         progress = {
+            "identity": state_identity,
             "step": 0,
             "best_validation_accuracy": float("-inf"),
             "rounds_without_improvement": 0,
@@ -378,14 +434,13 @@ def train_until_no_improvement(
                 optimizer,
                 best_state,
                 {
+                    "identity": state_identity,
                     "step": step,
                     "best_validation_accuracy": best_validation_accuracy,
                     "rounds_without_improvement": rounds_without_improvement,
                     "scheduler": scheduler.state_dict(),
                 },
             )
-            if validates and after_save is not None and placement.is_main:
-                after_save(state_path)
     progress_bar.close()
     if not math.isfinite(best_validation_accuracy):
         raise RuntimeError("no validation loss was finite")
@@ -399,7 +454,7 @@ def train_reward_model(
     placement: Placement,
     log_metrics: Callable[[dict], None],
     state_path: Path | None = None,
-    after_save: Callable[[Path], None] | None = None,
+    state_identity: str = "",
 ) -> tuple[RewardModel, dict[str, torch.Tensor], pd.DataFrame]:
     """Train on the train split, early stop on validation, evaluate on test.
 
@@ -443,8 +498,8 @@ def train_reward_model(
         placement=placement,
         micro_batch_size=configuration.micro_batch_size,
         state_path=state_path,
+        state_identity=state_identity,
         checkpoint_interval_steps=configuration.checkpoint_interval_steps,
-        after_save=after_save,
         max_steps=None
         if configuration.max_epochs is None
         else configuration.max_epochs
@@ -490,67 +545,76 @@ def state_directory(configuration: RewardModelConfiguration, prefix: str) -> Pat
     return Path(root) / prefix / configuration.name
 
 
-def pushes_training_state(configuration: RewardModelConfiguration) -> bool:
-    """Whether resumable state also goes to the hub after every save.
+def trained_identity(
+    configuration: RewardModelConfiguration, prefix: str, sources: dict[str, str]
+) -> str | None:
+    """The identity of the model on the hub, None unless it is trained and
+    current: made by this configuration from the labels of ``sources``.
 
-    Only a LoRA run's state is small enough, and only when writing straight
-    to the hub. A full fine-tune's is 16 bytes a parameter (64 GB at 4B) and
-    stays on local disk.
+    The metrics are uploaded last, so they mark training done and name the
+    identity. A model from before identities were recorded counts as
+    current only if its sources do not record one either.
     """
-    return configuration.lora_rank is not None and local_hub() is None
-
-
-def wandb_run_id(directory: Path) -> str:
-    """The run's wandb id, made on first start, so a resumed job logs to the same run."""
-    id_path = directory / "wandb_run_id"
-    if not id_path.exists():
-        id_path.write_text(uuid.uuid4().hex[:12])
-    return id_path.read_text().strip()
+    if not all(
+        hub_file_exists(REWARD_MODELS_REPOSITORY, filename, prefix)
+        for filename in [
+            configuration.checkpoint_filename,
+            configuration.metrics_filename,
+        ]
+    ):
+        return None
+    identity = recorded_provenance(
+        read_hub_dataframe(
+            REWARD_MODELS_REPOSITORY, configuration.metrics_filename, prefix
+        )
+    ).get(configuration.name, UNRECORDED)
+    if identity == UNRECORDED:
+        current = all(source == UNRECORDED for source in sources.values())
+    else:
+        current = identity.startswith(training_key(configuration, sources) + "-")
+    return identity if current else None
 
 
 def ensure_trained(
-    configuration: RewardModelConfiguration, pairs: pd.DataFrame, prefix: str
+    configuration: RewardModelConfiguration,
+    pairs: pd.DataFrame,
+    prefix: str,
+    sources: dict[str, str],
 ) -> pd.DataFrame:
-    """Train and upload the checkpoint and metrics unless the hub has them.
+    """Train and upload the checkpoint and metrics unless the hub has them,
+    current for ``sources``, the identities of the models labelling ``pairs``.
 
     Resumable state lives in ``state_directory`` until the checkpoint is
     uploaded; a rerun, such as a requeued Slurm job, resumes from it. Only
     rank 0 logs and uploads. Returns the validation and test metrics.
     """
-    if hub_file_exists(
-        REWARD_MODELS_REPOSITORY, configuration.checkpoint_filename, prefix
-    ):
+    if trained_identity(configuration, prefix, sources) is not None:
         return read_hub_dataframe(
             REWARD_MODELS_REPOSITORY, configuration.metrics_filename, prefix
         )
+    key = training_key(configuration, sources)
     placement = training_placement(configuration)
     directory = state_directory(configuration, prefix)
-    state_path = directory / configuration.training_state_filename
     log_metrics: Callable[[dict], None] = lambda row: None
     wandb_run = None
     if placement.is_main:
-        directory.mkdir(parents=True, exist_ok=True)
-        if (
-            pushes_training_state(configuration)
-            and not state_path.exists()
-            and hub_file_exists(
-                REWARD_MODELS_REPOSITORY, configuration.training_state_filename, prefix
-            )
+        if hub_file_exists(
+            REWARD_MODELS_REPOSITORY, configuration.metrics_filename, prefix
         ):
-            shutil.copyfile(
-                download_hub_file(
-                    REWARD_MODELS_REPOSITORY,
-                    configuration.training_state_filename,
-                    prefix,
-                ),
-                state_path,
+            print(
+                f"{prefix}/{configuration.name} was trained with other settings"
+                " or labels: retraining it"
             )
+        directory.mkdir(parents=True, exist_ok=True)
+        # Offline wandb ignores resuming, so each job segment logs a run of
+        # its own, and the group gathers a training's segments
         wandb_run = wandb.init(
             project=WANDB_PROJECT,
             name=f"{prefix}_{configuration.name}",
-            config=asdict(configuration) | {"hub_prefix": prefix},
-            id=wandb_run_id(directory),
-            resume="allow",
+            group=f"{prefix}_{configuration.name}_{key}",
+            id=uuid.uuid4().hex[:12],
+            config=asdict(configuration)
+            | {"hub_prefix": prefix, "training_key": key, "sources": sources},
         )
         wandb_run.define_metric("*", step_metric="step")
         log_metrics = wandb_run.log
@@ -560,44 +624,52 @@ def ensure_trained(
         pairs,
         placement,
         log_metrics,
-        state_path=state_path,
-        after_save=(
-            lambda path: upload_hub_file(REWARD_MODELS_REPOSITORY, path, prefix)
-        )
-        if pushes_training_state(configuration)
-        else None,
+        state_path=directory / configuration.training_state_filename,
+        state_identity=key,
     )
-    if wandb_run is not None:
-        wandb_run.finish()
-        upload_dataframe(
-            REWARD_MODELS_REPOSITORY,
-            configuration.metrics_filename,
-            trained_metrics,
-            prefix,
-        )
-        local_checkpoint_path = directory / configuration.checkpoint_filename
-        save_reward_model(
-            trained_model,
-            local_checkpoint_path,
-            {
-                name.removeprefix("scorer."): tensor
-                for name, tensor in best_state.items()
-            },
-        )
-        upload_hub_file(REWARD_MODELS_REPOSITORY, local_checkpoint_path, prefix)
-        # The checkpoint is safe, so the resumable state is no longer needed
-        shutil.rmtree(directory)
-    placement.barrier()
+    # Every collective is done. Leave the process group before rank 0's
+    # slow save and uploads, so no rank waits on them and times out
+    shutdown()
+    if wandb_run is None:
+        return trained_metrics
+    wandb_run.finish()
+    weights = {
+        name.removeprefix("scorer."): tensor for name, tensor in best_state.items()
+    }
+    identity = f"{key}-{weights_digest(weights)}"
+    local_checkpoint_path = directory / configuration.checkpoint_filename
+    save_reward_model(trained_model, local_checkpoint_path, weights, identity)
+    upload_hub_file(REWARD_MODELS_REPOSITORY, local_checkpoint_path, prefix)
+    # Last, as the metrics mark the model trained and name its identity
+    upload_dataframe(
+        REWARD_MODELS_REPOSITORY,
+        configuration.metrics_filename,
+        trained_metrics,
+        prefix,
+        {configuration.name: identity},
+    )
+    # The checkpoint is safe, so the resumable state is no longer needed
+    shutil.rmtree(directory)
     return trained_metrics
 
 
 def load_trained(
-    configuration: RewardModelConfiguration, prefix: str, placement: Placement
+    configuration: RewardModelConfiguration,
+    prefix: str,
+    placement: Placement,
+    identity: str,
 ) -> RewardModel:
-    """Load a trained checkpoint from the hub for scoring."""
-    return load_reward_model(
+    """Load a trained checkpoint from the hub for scoring, checking that it
+    is the model ``identity`` names."""
+    model = load_reward_model(
         download_hub_file(
             REWARD_MODELS_REPOSITORY, configuration.checkpoint_filename, prefix
         ),
         placement,
     )
+    if model.identity != identity:
+        raise RuntimeError(
+            f"{prefix}/{configuration.checkpoint_filename} is model {model.identity},"
+            f" but its metrics name {identity}: delete both and retrain"
+        )
+    return model

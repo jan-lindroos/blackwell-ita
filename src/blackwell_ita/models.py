@@ -1,3 +1,4 @@
+import hashlib
 from pathlib import Path
 
 import torch
@@ -6,6 +7,7 @@ from transformers import AutoModel, AutoTokenizer, PreTrainedTokenizerBase
 
 from blackwell_ita.data import Batch
 from blackwell_ita.distributed import Placement
+from blackwell_ita.hub import UNRECORDED
 
 LORA_TARGET_MODULES = [
     "q_proj",
@@ -139,6 +141,8 @@ class RewardModel(torch.nn.Module):
     """Scalar-head encoder with its tokenizer and truncation limit."""
 
     model_type: str
+    # Which training made the weights, once loaded from a checkpoint
+    identity: str = UNRECORDED
 
     def __init__(
         self,
@@ -254,8 +258,29 @@ def trainable_state_dict(model: RewardModel) -> dict[str, torch.Tensor]:
     }
 
 
+def checkpoint_tensors(
+    state_dict: dict[str, torch.Tensor],
+) -> dict[str, torch.Tensor]:
+    """The trained tensors as a checkpoint stores them, in bf16 on the CPU."""
+    return {
+        name: tensor.to("cpu", torch.bfloat16) for name, tensor in state_dict.items()
+    }
+
+
+def weights_digest(state_dict: dict[str, torch.Tensor]) -> str:
+    """A short hash of the tensors a checkpoint stores."""
+    digest = hashlib.sha256()
+    for name, tensor in sorted(checkpoint_tensors(state_dict).items()):
+        digest.update(name.encode())
+        digest.update(tensor.contiguous().flatten().view(torch.uint8).numpy())
+    return digest.hexdigest()[:12]
+
+
 def save_reward_model(
-    model: RewardModel, path: Path, state_dict: dict[str, torch.Tensor] | None = None
+    model: RewardModel,
+    path: Path,
+    state_dict: dict[str, torch.Tensor] | None = None,
+    identity: str = UNRECORDED,
 ) -> None:
     """Save the trained parameters in bf16 with everything needed to rebuild.
 
@@ -270,10 +295,8 @@ def save_reward_model(
             "encoder_name": model.encoder_name,
             "max_tokens": model.max_tokens,
             "lora_rank": model.lora_rank,
-            "state_dict": {
-                name: tensor.to("cpu", torch.bfloat16)
-                for name, tensor in state_dict.items()
-            },
+            "identity": identity,
+            "state_dict": checkpoint_tensors(state_dict),
         },
         path,
     )
@@ -290,5 +313,6 @@ def load_reward_model(path: Path, placement: Placement) -> RewardModel:
     )
     assert set(trainable_state_dict(model)) == set(checkpoint["state_dict"])
     model.scorer.load_state_dict(checkpoint["state_dict"], strict=False)
+    model.identity = checkpoint.get("identity", UNRECORDED)
     placement.prepare_for_inference(model)
     return model

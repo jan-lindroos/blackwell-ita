@@ -1,18 +1,29 @@
+import json
 import math
-from pathlib import Path
+from dataclasses import replace
 
 import pandas as pd
 import pytest
 import torch
 
+# The autouse fixture swaps in a tiny decoder and character tokenizer
+from test_models import tiny_backbone  # noqa: F401
+
 from blackwell_ita import training
 from blackwell_ita.data import PreferencePairDataset
-from blackwell_ita.runs import GEMMA_RUN
+from blackwell_ita.distributed import Placement
+from blackwell_ita.hub import UNRECORDED
+from blackwell_ita.runs import GEMMA_RUN, QWEN_RUN
 from blackwell_ita.training import (
+    RewardModelConfiguration,
+    ensure_trained,
     evaluate,
     gradient_accumulation,
+    load_trained,
     logged_metrics,
     train_until_no_improvement,
+    trained_identity,
+    training_key,
 )
 
 
@@ -26,8 +37,10 @@ class ScriptedModel(torch.nn.Module):
         self.validation_accuracies = iter(validation_accuracies)
 
     def compute_loss(self, batch, device):
-        # The gradient is -1, so every AdamW step raises the weight
-        return -self.weight
+        # The gradient is negative, so every AdamW step raises the weight. Its
+        # size is random, as dropout makes it, so resuming must restore the
+        # random number generator to match
+        return -self.weight * (1 + torch.rand(()))
 
     def batch_logits(self, batch, device):
         accuracy = next(self.validation_accuracies)
@@ -102,31 +115,44 @@ class Interrupted(Exception):
     pass
 
 
-def test_resuming_from_saved_state_matches_an_uninterrupted_run(tmp_path):
-    validation_accuracies = [0.3, 0.5, 0.4, 0.7, 0.7, 0.6]
-    uninterrupted_model = ScriptedModel(validation_accuracies)
-    uninterrupted_accuracy = run_training(uninterrupted_model)
-    state_path = tmp_path / "state.pt"
-    saved_steps = []
+def interrupt_after_two_saves(monkeypatch, saved_steps: list[int]) -> None:
+    save_training_state = training.save_training_state
 
-    def die_after_two_saves(path: Path) -> None:
-        saved_steps.append(torch.load(path, weights_only=True)["progress"]["step"])
+    def save_then_maybe_die(path, *arguments):
+        save_training_state(path, *arguments)
+        saved_steps.append(arguments[-1]["step"])
         if len(saved_steps) == 2:
             raise Interrupted
 
-    with pytest.raises(Interrupted):
-        run_training(
-            ScriptedModel(validation_accuracies),
-            state_path=state_path,
-            after_save=die_after_two_saves,
-        )
+    monkeypatch.setattr(training, "save_training_state", save_then_maybe_die)
+
+
+def test_resuming_from_saved_state_matches_an_uninterrupted_run(tmp_path, monkeypatch):
+    validation_accuracies = [0.3, 0.5, 0.4, 0.7, 0.7, 0.6]
+    uninterrupted_model = ScriptedModel(validation_accuracies)
+    torch.manual_seed(0)
+    uninterrupted_accuracy = run_training(uninterrupted_model)
+    state_path = tmp_path / "state.pt"
+    saved_steps = []
+    with monkeypatch.context() as patch:
+        interrupt_after_two_saves(patch, saved_steps)
+        torch.manual_seed(0)
+        with pytest.raises(Interrupted):
+            run_training(
+                ScriptedModel(validation_accuracies),
+                state_path=state_path,
+                state_identity="a",
+            )
     assert saved_steps == [2, 4]
-    # A fresh model, as a requeued job builds, resumes from the file alone
+    # A fresh model, as a requeued job builds, resumes from the file alone,
+    # random number generators included
     resumed_model = ScriptedModel(validation_accuracies[2:])
     resumed_steps = []
+    torch.manual_seed(1)
     resumed_accuracy = run_training(
         resumed_model,
         state_path=state_path,
+        state_identity="a",
         log_metrics=lambda row: resumed_steps.append(row["step"]),
     )
     assert resumed_accuracy == uninterrupted_accuracy
@@ -134,9 +160,29 @@ def test_resuming_from_saved_state_matches_an_uninterrupted_run(tmp_path):
     assert resumed_steps[0] == 5
 
 
+def test_state_saved_with_other_settings_is_discarded(tmp_path, monkeypatch, capsys):
+    state_path = tmp_path / "state.pt"
+    with monkeypatch.context() as patch:
+        interrupt_after_two_saves(patch, [])
+        with pytest.raises(Interrupted):
+            run_training(
+                ScriptedModel([0.1, 0.2]), state_path=state_path, state_identity="a"
+            )
+    steps = []
+    run_training(
+        ScriptedModel([0.1, 0.2, 0.3]),
+        state_path=state_path,
+        state_identity="b",
+        max_steps=6,
+        log_metrics=lambda row: steps.append(row["step"]),
+    )
+    assert steps[0] == 1
+    assert f"discarding {state_path}" in capsys.readouterr().out
+    assert torch.load(state_path, weights_only=True)["progress"]["identity"] == "b"
+
+
 def test_resumable_state_is_also_saved_between_validations(tmp_path, monkeypatch):
     saved_steps = []
-    uploaded_steps = []
     save_training_state = training.save_training_state
 
     def record_save(path, placement, model, optimizer, best_state, progress):
@@ -149,13 +195,8 @@ def test_resumable_state_is_also_saved_between_validations(tmp_path, monkeypatch
         max_steps=5,
         checkpoint_interval_steps=3,
         state_path=tmp_path / "state.pt",
-        after_save=lambda path: uploaded_steps.append(
-            torch.load(path, weights_only=True)["progress"]["step"]
-        ),
     )
     assert saved_steps == [2, 3, 4, 5]
-    # Only the validations' states are passed on, to go to the hub
-    assert uploaded_steps == [2, 4, 5]
 
 
 class MeanTargetModel(torch.nn.Module):
@@ -252,9 +293,44 @@ def test_ensure_trained_skips_training_when_the_checkpoint_is_on_the_hub(monkeyp
         raise AssertionError("training ran although the checkpoint exists")
 
     monkeypatch.setattr(training, "train_reward_model", fail_training)
-    assert training.ensure_trained(GEMMA_RUN.gold, pd.DataFrame(), "prefix").equals(
+    assert training.ensure_trained(GEMMA_RUN.gold, pd.DataFrame(), "prefix", {}).equals(
         saved_metrics
     )
+
+
+def metrics_recording(monkeypatch, provenance: dict[str, str] | None) -> None:
+    metrics = pd.DataFrame({"split": ["test"]})
+    if provenance is not None:
+        metrics.attrs["provenance"] = json.dumps(provenance)
+    monkeypatch.setattr(training, "hub_file_exists", lambda *arguments: True)
+    monkeypatch.setattr(training, "read_hub_dataframe", lambda *arguments: metrics)
+
+
+def test_a_model_is_current_only_for_its_settings_and_labels(monkeypatch):
+    proxy = QWEN_RUN.proxies[0]
+    key = training_key(proxy, {"gold": "g1"})
+    metrics_recording(monkeypatch, {proxy.name: f"{key}-digest"})
+    assert trained_identity(proxy, "prefix", {"gold": "g1"}) == f"{key}-digest"
+    # A retrained gold, or another learning rate, makes it stale
+    assert trained_identity(proxy, "prefix", {"gold": "g2"}) is None
+    assert (
+        trained_identity(replace(proxy, learning_rate=1.0), "prefix", {"gold": "g1"})
+        is None
+    )
+    # How the job runs is not what the model learns
+    assert (
+        trained_identity(replace(proxy, micro_batch_size=2), "prefix", {"gold": "g1"})
+        == f"{key}-digest"
+    )
+
+
+def test_a_model_from_before_identities_is_current_only_with_sources_like_it(
+    monkeypatch,
+):
+    proxy = QWEN_RUN.proxies[0]
+    metrics_recording(monkeypatch, None)
+    assert trained_identity(proxy, "prefix", {"gold": UNRECORDED}) == UNRECORDED
+    assert trained_identity(proxy, "prefix", {"gold": "g1"}) is None
 
 
 def test_train_until_no_improvement_stops_at_the_step_cap():
@@ -266,3 +342,54 @@ def test_train_until_no_improvement_stops_at_the_step_cap():
         range(1, 6)
     )
     assert sum("early_stopping/loss" in row for row in logged_rows) == 3
+
+
+class OfflineWandbRun:
+    def define_metric(self, *arguments, **keywords):
+        pass
+
+    def log(self, row):
+        pass
+
+    def finish(self):
+        pass
+
+
+def test_a_trained_model_carries_its_identity_to_whatever_loads_it(
+    offline_local_hub, tmp_path, monkeypatch
+):
+    monkeypatch.setenv("BLACKWELL_ITA_STATE_DIR", str(tmp_path / "state"))
+    monkeypatch.setattr(training.wandb, "init", lambda **keywords: OfflineWandbRun())
+    configuration = RewardModelConfiguration(
+        name="tiny",
+        model_type="pairwise",
+        encoder_name="tiny",
+        lora_rank=None,
+        learning_rate=1e-3,
+        evaluation_interval_steps=2,
+        max_tokens=64,
+        batch_size=2,
+        max_epochs=1,
+    )
+    pairs = pd.DataFrame(
+        {
+            "split": ["train"] * 4 + ["validation", "test"] * 2,
+            "prompt": list("abcdefgh"),
+            "response_a": ["x"] * 8,
+            "response_b": ["y"] * 8,
+            "preference": [1.0, 0.0] * 4,
+        }
+    )
+    sources = {"gold": "g1"}
+    ensure_trained(configuration, pairs, "prefix", sources)
+    identity = trained_identity(configuration, "prefix", sources)
+    assert identity is not None
+    assert identity.startswith(training_key(configuration, sources) + "-")
+    assert (
+        load_trained(configuration, "prefix", Placement("cpu"), identity).identity
+        == identity
+    )
+    with pytest.raises(RuntimeError, match="retrain"):
+        load_trained(configuration, "prefix", Placement("cpu"), "another")
+    # The state is gone once the checkpoint is safe
+    assert not (tmp_path / "state").joinpath("prefix", "tiny").exists()

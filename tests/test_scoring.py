@@ -4,10 +4,12 @@ from test_models import CharacterTokenizer
 
 from blackwell_ita import scoring
 from blackwell_ita.scoring import (
+    download_tensors,
     pairwise_preference_tensor,
     preferences_to_rewards,
     rewards_to_preferences,
     score_with_resume,
+    upload_tensors,
     win_rates_against,
 )
 
@@ -109,19 +111,20 @@ def test_preferences_to_rewards_recovers_rewards_up_to_a_per_participant_constan
     )
 
 
-def test_score_with_resume_scores_only_missing_keys_and_checkpoints(monkeypatch):
-    hub_storage = {"tensors.npz": {"done": np.zeros(1)}}
-    monkeypatch.setattr(
-        scoring,
-        "download_tensors",
-        lambda repository_id, filename, prefix: dict(hub_storage.get(filename, {})),
-    )
+def test_score_with_resume_scores_only_missing_keys_and_checkpoints(
+    offline_local_hub, monkeypatch
+):
+    uploads = []
+    upload_tensors = scoring.upload_tensors
     monkeypatch.setattr(
         scoring,
         "upload_tensors",
-        lambda repository_id, filename, tensors, prefix: hub_storage.update(
-            {filename: dict(tensors)}
+        lambda *arguments: (
+            uploads.append(len(arguments[2])) or upload_tensors(*arguments)
         ),
+    )
+    upload_tensors(
+        "repository", "tensors.npz", {"done": np.zeros(1)}, "prefix", {"gold": "a"}
     )
     scored_inputs = []
 
@@ -135,9 +138,29 @@ def test_score_with_resume_scores_only_missing_keys_and_checkpoints(monkeypatch)
         "prefix",
         {"done": 9.0, "first": 1.0, "second": 2.0, "third": 3.0},
         score_one,
+        {"gold": "a"},
         checkpoint_every=2,
     )
     assert scored_inputs == [1.0, 2.0, 3.0]
     assert list(tensors) == ["done", "first", "second", "third"]
     assert tensors["done"].tolist() == [0.0]
-    assert set(hub_storage["tensors.npz"]) == {"done", "first", "second", "third"}
+    assert uploads == [3, 4]
+    saved, provenance = download_tensors("repository", "tensors.npz", "prefix")
+    assert set(saved) == {"done", "first", "second", "third"}
+    assert provenance == {"gold": "a"}
+
+
+def test_score_with_resume_rescores_from_scratch_for_another_model(offline_local_hub):
+    upload_tensors(
+        "repository", "tensors.npz", {"done": np.zeros(1)}, "prefix", {"gold": "a"}
+    )
+    tensors = score_with_resume(
+        "repository",
+        "tensors.npz",
+        "prefix",
+        {"done": 9.0, "first": 1.0},
+        lambda value: np.full(1, value),
+        {"gold": "b"},
+    )
+    assert tensors["done"].tolist() == [9.0]
+    assert download_tensors("repository", "tensors.npz", "prefix")[1] == {"gold": "b"}
