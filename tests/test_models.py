@@ -19,9 +19,11 @@ class CharacterTokenizer:
     """One token per character, right padded with id 0, no BOS token."""
 
     bos_token = None
+    eos_token = "z"
+    pad_token = None
     padding_side = "right"
 
-    def encode(self, text: str) -> list[int]:
+    def encode(self, text: str, add_special_tokens: bool = True) -> list[int]:
         return [ord(character) % 97 + 1 for character in text]
 
     def decode(self, token_ids: list[int]) -> str:
@@ -131,6 +133,36 @@ def test_truncated_pairwise_text_donates_surplus_to_longer_response():
         marker_length + 20,
     )
     assert truncated_text == pairwise_text("p", "a" * 16, "b" * 4)
+
+
+class BosAddingTokenizer(CharacterTokenizer):
+    """Prepends a BOS token, id 0, unless asked not to, as Llama's does."""
+
+    def encode(self, text: str, add_special_tokens: bool = True) -> list[int]:
+        return [0] * add_special_tokens + super().encode(text)
+
+    def decode(self, token_ids: list[int]) -> str:
+        return "".join(
+            "<s>" if token_id == 0 else chr(token_id - 1 + 97) for token_id in token_ids
+        )
+
+
+def test_truncated_pairwise_text_keeps_bos_out_of_the_responses():
+    marker_length = len(pairwise_text("p", "", ""))
+    truncated_text = truncated_pairwise_text(
+        "p",
+        "a" * 50,
+        "b" * 50,
+        BosAddingTokenizer(),  # pyright: ignore[reportArgumentType]
+        # The scored text carries one BOS token
+        marker_length + 1 + 20,
+    )
+    assert truncated_text == pairwise_text("p", "a" * 10, "b" * 10)
+
+
+def test_a_tokenizer_without_a_pad_token_pads_with_eos():
+    model = PairwisePreferenceModel("tiny", 64, None)
+    assert model.tokenizer.pad_token == CharacterTokenizer.eos_token
 
 
 @pytest.mark.parametrize(

@@ -43,8 +43,10 @@ def truncated_pairwise_text(
     left after the prompt and markers is split equally between the responses,
     a response shorter than its half donating the surplus to the other.
     """
-    first_token_ids = tokenizer.encode(first_response)
-    second_token_ids = tokenizer.encode(second_response)
+    # Without special tokens, or Llama's <|begin_of_text|> would be decoded
+    # into the middle of the text
+    first_token_ids = tokenizer.encode(first_response, add_special_tokens=False)
+    second_token_ids = tokenizer.encode(second_response, add_special_tokens=False)
     response_budget = max_tokens - len(tokenizer.encode(pairwise_text(prompt, "", "")))
     if len(first_token_ids) + len(second_token_ids) <= response_budget:
         return pairwise_text(prompt, first_response, second_response)
@@ -137,6 +139,10 @@ class RewardModel(torch.nn.Module):
         self.lora_rank = lora_rank
         self.tokenizer = AutoTokenizer.from_pretrained(encoder_name)
         self.tokenizer.padding_side = "right"
+        # Llama defines no pad token. Pooling reads the attention mask, so
+        # which token pads does not matter
+        if self.tokenizer.pad_token is None:
+            self.tokenizer.pad_token = self.tokenizer.eos_token
         # Gemma defines <bos> but its tokenizer does not add it
         bos_token = self.tokenizer.bos_token
         adds_bos_token = (

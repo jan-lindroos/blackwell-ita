@@ -6,7 +6,7 @@ import torch
 
 from blackwell_ita import training
 from blackwell_ita.data import PreferencePairDataset
-from blackwell_ita.habermas import GOLD_CONFIGURATION
+from blackwell_ita.runs import GEMMA_RUN
 from blackwell_ita.training import (
     evaluate,
     logged_metrics,
@@ -174,7 +174,7 @@ def test_ensure_trained_skips_training_when_the_checkpoint_is_on_the_hub(monkeyp
 
     monkeypatch.setattr(training, "train_reward_model", fail_training)
     assert training.ensure_trained(
-        GOLD_CONFIGURATION, pd.DataFrame(), "prefix", "cpu"
+        GEMMA_RUN.gold, pd.DataFrame(), "prefix", "cpu"
     ).equals(saved_metrics)
 
 

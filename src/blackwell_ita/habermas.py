@@ -8,7 +8,6 @@ from blackwell_ita.generation import generate_responses
 from blackwell_ita.hub import ARTIFACTS_REPOSITORY, ensure_hub_dataframe
 from blackwell_ita.models import RewardModel
 from blackwell_ita.scoring import pairwise_preference_tensor, win_rates_against
-from blackwell_ita.training import RewardModelConfiguration
 
 COMPARISONS_URL = "https://storage.googleapis.com/habermas_machine/datasets/hm_all_candidate_comparisons.parquet"
 SURVEY_URL = "https://storage.googleapis.com/habermas_machine/datasets/hm_all_round_survey_responses.parquet"
@@ -24,34 +23,9 @@ COMPARISON_COLUMNS = {
     "candidates.text": "statements",
     "rankings.numerical_ranks": "ranks",
 }
-HABERMAS_PREFIX = "habermas-gold"
-# The selecting proxies keep their checkpoints and runs apart from the gold's
-SELECTOR_PREFIX = "habermas-selector"
-# The gold model is trained on human rankings and stands in for the
-# participants. The proxies select and only ever see gold labels
-GOLD_CONFIGURATION = RewardModelConfiguration(
-    name="gemma4_31b_pairwise_lora",
-    model_type="pairwise",
-    encoder_name="google/gemma-4-31B-it",
-    lora_rank=16,
-    learning_rate=1e-4,
-    evaluation_interval_steps=1000,
-    max_tokens=2048,
-    batch_size=8,
-)
-PROXY_CONFIGURATIONS = [
-    RewardModelConfiguration(
-        name=f"qwen3_4b_{model_type}",
-        model_type=model_type,
-        encoder_name="Qwen/Qwen3-4B-Instruct-2507",
-        lora_rank=None,
-        learning_rate=5e-6,
-        evaluation_interval_steps=1000,
-        max_tokens=2048,
-        max_epochs=1,
-    )
-    for model_type in ["bradley_terry", "pairwise"]
-]
+# Every run shares the human data and the generated pools. The name
+# predates named runs, when this was the gold model's prefix too
+DATA_PREFIX = "habermas-gold"
 # The paper's questions are withheld from every split, test included
 PAPER_QUESTION_COUNT = 200
 # None takes every eligible question
@@ -248,7 +222,7 @@ def ensure_rankings() -> pd.DataFrame:
     return ensure_hub_dataframe(
         ARTIFACTS_REPOSITORY,
         "rankings.parquet",
-        HABERMAS_PREFIX,
+        DATA_PREFIX,
         lambda: assign_habermas_splits(load_habermas_rankings()),
     )
 
@@ -258,7 +232,7 @@ def ensure_groups(rankings: pd.DataFrame) -> pd.DataFrame:
     return ensure_hub_dataframe(
         ARTIFACTS_REPOSITORY,
         "groups.parquet",
-        HABERMAS_PREFIX,
+        DATA_PREFIX,
         lambda: pd.concat(
             [
                 deliberation_groups(rankings, split_name, group_count)
@@ -380,7 +354,7 @@ def ensure_candidates(rankings: pd.DataFrame, groups: pd.DataFrame) -> pd.DataFr
     return ensure_hub_dataframe(
         ARTIFACTS_REPOSITORY,
         "candidates.parquet",
-        HABERMAS_PREFIX,
+        DATA_PREFIX,
         lambda: generate_candidates(
             candidate_prompts(groups, style_examples(rankings))
         ),
@@ -464,7 +438,7 @@ def ensure_winners(groups: pd.DataFrame, rankings: pd.DataFrame) -> pd.DataFrame
     return ensure_hub_dataframe(
         ARTIFACTS_REPOSITORY,
         "winners.parquet",
-        HABERMAS_PREFIX,
+        DATA_PREFIX,
         lambda: round_winners(
             groups[groups["split"].isin(["test", "paper"])],  # pyright: ignore[reportArgumentType]
             rankings,

@@ -1,6 +1,9 @@
 """RoB (Blackwell Robust Nash) on a pool of distinct candidate responses."""
 
+import json
 import warnings
+from collections.abc import Iterator, Mapping, Sequence
+from itertools import product
 from typing import NamedTuple
 
 import cvxpy as cp
@@ -237,3 +240,97 @@ class RoB:
                 f"RoB did not reach tolerance {tolerance:g} (gap {upper - lower:g})"
             )
         return RoBResult(best, best_welfare, lower, max(0.0, upper - lower))
+
+
+# Absolute RMS budgets in probability units, or multipliers of a base budget
+ALPHAS = (0, 0.001, 0.003, 0.01, 0.03, 0.1, 0.3, 1)
+# Normalised KL costs, beta = b / log(N)
+B_GRID = (0, 0.0005, 0.001, 0.0025, 0.005, 0.01, 0.02, 0.035, 0.05, 0.1)
+SWEEP_COLUMNS = (
+    "question",
+    "n",
+    "repeat",
+    "alpha",
+    "epsilon_effective",
+    "b",
+    "beta",
+    "indices",
+    "policy",
+    "robust_welfare",
+    "objective",
+    "gap",
+    "proxy_welfare",
+    "gold_welfare",
+)
+
+
+def sweep_rows(
+    proxy: Mapping[str, np.ndarray],
+    gold: Mapping[str, np.ndarray],
+    questions: Sequence[str],
+    base_budget: Mapping[str, np.ndarray] | Sequence[float],
+    alphas: Sequence[float],
+    coefficients: Sequence[float],
+    normalise_kl: bool,
+    sizes: Sequence[int],
+    repeats: int,
+    seed: int,
+) -> Iterator[tuple]:
+    """Select a RoB policy on the proxy and score it on both proxy and gold.
+
+    Yields one ``SWEEP_COLUMNS`` row per question, pool, alpha and KL
+    coefficient. ``base_budget`` maps a question to its base RMS budget or is
+    one shared budget. Pools draw with replacement, seeded by the question's
+    position among every proxy key, so limiting ``questions`` leaves the other
+    draws unchanged. With ``normalise_kl`` a coefficient is b, beta = b / log(N)
+    for N > 1 and zero for N = 1; otherwise it is beta itself.
+    """
+    for number, key in enumerate(sorted(proxy)):
+        if key not in questions:
+            continue
+        tensor = preference_tensor(proxy[key])
+        reference = preference_tensor(gold[key])
+        if reference.shape != tensor.shape:
+            raise ValueError(f"Proxy and gold tensor shapes differ for {key!r}")
+        base = np.asarray(
+            base_budget[key] if isinstance(base_budget, Mapping) else base_budget,
+            dtype=float,
+        )
+        if base.shape == (1,):
+            base = base[0]
+        if (
+            base.shape not in ((), (len(tensor),))
+            or not np.isfinite(base).all()
+            or np.any(base < 0)
+        ):
+            raise ValueError(f"Invalid base RMS budget for {key!r}")
+        rng = np.random.default_rng([seed, number])
+        for repeat in range(repeats):
+            draw = rng.integers(tensor.shape[1], size=max(sizes))
+            for n in sizes:
+                ids, counts = np.unique(draw[:n], return_counts=True)
+                proxy_panel = tensor[:, ids, :]
+                gold_panel = reference[:, ids, :]
+                rob = RoB(proxy_panel[:, :, ids], counts)
+                for alpha, coefficient in product(alphas, coefficients):
+                    b, beta = "", coefficient
+                    if normalise_kl:
+                        b, beta = coefficient, coefficient / np.log(n) if n > 1 else 0.0
+                    epsilon = alpha * base
+                    result = rob.solve(epsilon, beta)
+                    yield (
+                        key,
+                        n,
+                        repeat,
+                        alpha,
+                        json.dumps(epsilon.tolist()),
+                        b,
+                        beta,
+                        json.dumps(ids.tolist()),
+                        json.dumps(result.policy.tolist()),
+                        result.welfare,
+                        result.objective,
+                        result.gap,
+                        geometric_mean(result.policy @ proxy_panel).min(),
+                        geometric_mean(result.policy @ gold_panel).min(),
+                    )

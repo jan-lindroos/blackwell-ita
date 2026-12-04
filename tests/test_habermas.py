@@ -2,12 +2,9 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from blackwell_ita import training
 from blackwell_ita.habermas import (
     CANDIDATE_SLOTS,
-    GOLD_CONFIGURATION,
     PLACEHOLDER_OPINION,
-    PROXY_CONFIGURATIONS,
     assign_habermas_splits,
     candidate_prompts,
     candidate_sets,
@@ -129,15 +126,6 @@ def test_candidate_sets_group_participants_who_saw_the_same_statements():
     assert sets.iloc[0]["set_id"] == "r_0"
     assert sets.iloc[0]["opinions"] == ["Yes.", "No."]
     assert candidate_sets(ranking_frame(), "train").empty
-
-
-def test_configurations_have_unique_names_and_known_model_types():
-    configurations = [GOLD_CONFIGURATION, *PROXY_CONFIGURATIONS]
-    names = [configuration.name for configuration in configurations]
-    assert len(names) == len(set(names))
-    assert {configuration.model_type for configuration in configurations} <= set(
-        training.REWARD_MODEL_CLASSES
-    )
 
 
 def opening_rankings(split_name: str, question_count: int) -> pd.DataFrame:
