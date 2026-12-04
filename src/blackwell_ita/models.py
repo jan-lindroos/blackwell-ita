@@ -5,7 +5,7 @@ import torch
 from peft import LoraConfig, get_peft_model
 from transformers import AutoModel, AutoTokenizer, PreTrainedTokenizerBase
 
-from blackwell_ita.data import Batch
+from blackwell_ita.batches import Batch
 from blackwell_ita.distributed import Placement
 from blackwell_ita.hub import UNRECORDED
 
@@ -88,7 +88,6 @@ class ScalarHeadEncoder(torch.nn.Module):
         self,
         encoder_name: str,
         lora_rank: int | None,
-        gradient_checkpointing: bool,
         device_map: str | None = None,
     ) -> None:
         """Load the decoder, optionally wrap it in LoRA, attach a fresh head."""
@@ -101,10 +100,11 @@ class ScalarHeadEncoder(torch.nn.Module):
         # Multimodal checkpoints (Gemma 4) nest the text decoder; the vision
         # and audio embedders are never used
         self.encoder = getattr(pretrained_model, "language_model", pretrained_model)
-        if gradient_checkpointing:
-            self.encoder.gradient_checkpointing_enable(
-                gradient_checkpointing_kwargs={"use_reentrant": False}
-            )
+        # Activations are recomputed in the backward pass: at 2048 tokens they
+        # would not fit otherwise
+        self.encoder.gradient_checkpointing_enable(
+            gradient_checkpointing_kwargs={"use_reentrant": False}
+        )
         if lora_rank is not None:
             self.encoder = get_peft_model(
                 self.encoder,  # pyright: ignore[reportArgumentType]
@@ -149,7 +149,6 @@ class RewardModel(torch.nn.Module):
         encoder_name: str,
         max_tokens: int,
         lora_rank: int | None,
-        gradient_checkpointing: bool = True,
         device_map: str | None = None,
     ) -> None:
         """Build the encoder and load the tokenizer."""
@@ -172,9 +171,7 @@ class RewardModel(torch.nn.Module):
         self.text_prefix = (
             bos_token if bos_token is not None and not adds_bos_token else ""
         )
-        self.scorer = ScalarHeadEncoder(
-            encoder_name, lora_rank, gradient_checkpointing, device_map
-        )
+        self.scorer = ScalarHeadEncoder(encoder_name, lora_rank, device_map)
 
     def score(self, texts: list[str], device: str) -> torch.Tensor:
         """Tokenize texts and return one logit per text."""

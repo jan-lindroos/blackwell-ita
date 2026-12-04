@@ -60,8 +60,7 @@ one GPU, or the CPU. `src/blackwell_ita/distributed.py` makes that choice.
 | `score-proxy` | One proxy's preferences on the test and paper pools                                              | GPU                      |
 | `results`     | Result tables for one split (`--split test` or `paper`), uploaded and printed                    | CPU only                 |
 | `rob`         | RoB sweep over local proxy and gold NPZs, written as CSV to stdout                               | CPU only, no hub access  |
-| `prefetch`    | Caches every run's model weights and hub files, for jobs without internet                        | Internet                 |
-| `push`        | Uploads what offline jobs wrote to `$BLACKWELL_ITA_LOCAL_HUB`, prefetches, then removes it there | Internet                 |
+| `sync`        | Uploads what offline jobs wrote to `$BLACKWELL_ITA_LOCAL_HUB`, then caches every run's model weights and hub files for them | Internet |
 | `jobs`        | A run's Slurm jobs, or the smoke jobs, one a line, for `slurm/submit.sh`                         | Nothing                  |
 | `smoke`       | A few full-length training steps and a scoring batch for one model, measuring GPU memory         | GPU                      |
 
@@ -94,7 +93,7 @@ model and its state. Files from before identities were recorded count as
 current only alongside models from before then too.
 
 **Retraining** a model from scratch: delete its checkpoint and metrics from
-the hub, then rerun the pipeline (on Sulis: `slurm/prefetch.sh`, then
+the hub, then rerun the pipeline (on Sulis: `slurm/sync.sh`, then
 `slurm/submit.sh`). Everything downstream of it, scores, proxies and
 results, rebuilds by itself. For example, for the `qwen` run's gold:
 
@@ -117,7 +116,7 @@ checkpoints and training metrics in the model repository
 | Prefix                   | Repository    | Holds                                                                                       |
 | ------------------------ | ------------- | ------------------------------------------------------------------------------------------- |
 | `habermas-gold`          | artifacts     | Shared data: `rankings`, `groups`, `candidates`, `winners` (parquet)                        |
-| `habermas-gold`          | artifacts     | `gemma` run: `gold_{split}.npz`, `gold_{split}_winner.npz`, `proxy_{split}_{proxy}.npz`, result tables |
+| `habermas-gold`          | artifacts     | `gemma` run: `gold_{split}.npz`, `gold_{split}_winner.npz`, `proxy_{split}_{proxy}.npz`, `{table}_{split}.parquet` result tables |
 | `habermas-gold`          | reward-models | `gemma` run: gold checkpoint and metrics                                                    |
 | `habermas-selector`      | reward-models | `gemma` run: proxy checkpoints and metrics                                                  |
 | `habermas-qwen-gold`     | both          | `qwen` run: as `habermas-gold` for the `gemma` run, without the shared data                 |
@@ -135,29 +134,26 @@ each, through the scripts in `slurm/`:
 | ----------------- | ---------- | ----------------------------------------------------------------------- |
 | `env.sh`          | sourced    | Paths under `$BLACKWELL_ITA_WORK`, partitions, the offline job settings |
 | `setup.sh`        | login node | One time: installs uv, syncs the locked environment, logs in            |
-| `prefetch.sh`     | login node | Downloads the runs' model weights and hub files                         |
+| `sync.sh`         | login node | Uploads the jobs' results, caches model weights and hub files, syncs wandb |
 | `submit.sh`       | login node | Queues a run's stages in dependency order, or the smoke jobs            |
-| `stage.sbatch`    | job        | Runs any one stage, under torchrun when it has several processes        |
-| `smoke.sbatch`    | job        | Checks driver and CUDA, measures one model's memory and speed           |
-| `push.sh`         | login node | Uploads the jobs' results to the hub and syncs their wandb runs         |
+| `stage.sbatch`    | job        | Runs any one stage or smoke test, under torchrun when it has several processes |
 
 **Offline jobs.** The compute nodes are assumed to have no internet, and the
-login nodes allow downloads but no compute. So `prefetch.sh` fills the
-Hugging Face cache (`$HF_HOME`), jobs run with `HF_HUB_OFFLINE=1`, and every
-upload a job makes lands instead in a local mirror of the hub,
-`$BLACKWELL_ITA_LOCAL_HUB`, which later stages read first. `push.sh` uploads
+login nodes allow downloads but no compute. So `sync.sh` fills the Hugging
+Face cache (`$HF_HOME`), jobs run with `HF_HUB_OFFLINE=1`, and every upload
+a job makes lands instead in a local mirror of the hub,
+`$BLACKWELL_ITA_LOCAL_HUB`, which later stages read first. `sync.sh` uploads
 the mirror, and syncs the offline wandb runs, from the login node. One path
 for everything, and nothing is lost if the network or the hub is down.
 
-A file in the mirror hides the hub's copy, so `push.sh` empties the mirror
+A file in the mirror hides the hub's copy, so `sync.sh` empties the mirror
 of what it uploaded, after refreshing the cache from the hub: from then on
 jobs read the hub's copy, and any later change to it, from the cache. The
-cache only knows the hub as of its last refresh, so rerun `prefetch.sh`
-after anything changes on the hub from elsewhere. It always fetches both
-runs' files: offline, a file the last refresh skipped reads as missing.
+cache only knows the hub as of its last refresh, so rerun `sync.sh` after
+anything changes on the hub from elsewhere. It always fetches both runs'
+files: offline, a file the last refresh skipped reads as missing.
 
-**Memory**, at 2048 tokens (the arithmetic is in `src/blackwell_ita/runs.py`;
-the smoke jobs measure it):
+**Memory**, at 2048 tokens, as the smoke jobs measure it:
 
 | Model                     | Training                                                                  | Scoring              |
 | ------------------------- | ------------------------------------------------------------------------- | -------------------- |
@@ -165,8 +161,13 @@ the smoke jobs measure it):
 | Qwen3-4B, full fine-tune  | 3 GPUs, FSDP2: 64 GB of fp32 weights and AdamW state, ~21 GB each, 2 x 2 sequences per GPU | 1 GPU, bf16 |
 | Llama-3.2-1B, full fine-tune | 1 GPU: 20 GB of fp32 weights and AdamW state, 3 x 4 sequences          | 1 GPU, bf16          |
 
-Batches stay at 8 (Gemma) and 12 pairs per optimizer step whatever the
-hardware: each configuration's `micro_batch_size` sets the micro-batches and
+Full fine-tuning keeps fp32 weights, gradients and two AdamW moments, 16
+bytes a parameter; activations add a few GB with gradient checkpointing, and
+AdamW's temporaries up to ~5 GB. The Gemma gold's ~62 GB of frozen bf16
+weights fit no one GPU, so its layers are split, one GPU computing at a
+time, which is simpler than sharding a frozen base; 4-bit QLoRA stays in
+reserve should it not fit. Batches stay at 8 (Gemma) and 12 pairs per
+optimizer step whatever the hardware: each configuration's `micro_batch_size` sets the micro-batches and
 gradient accumulation makes up the rest.
 
 **Resuming.** A stage job is requeued ten minutes before its time limit and
@@ -183,7 +184,7 @@ On a login node:
 git clone <this repository> blackwell-ita && cd blackwell-ita
 echo 'export SULIS_ACCOUNT=suxxx-yourproject' >> ~/.bashrc && source ~/.bashrc
 bash slurm/setup.sh                 # uv, the environment, hf and wandb logins
-bash slurm/prefetch.sh              # ~75 GB of weights, plus the data
+bash slurm/sync.sh                  # ~75 GB of weights, plus the data
 ```
 
 Everything goes under `~/blackwell-ita-work` unless `BLACKWELL_ITA_WORK` says
@@ -228,7 +229,7 @@ Each model gets a `train` and a `score` row. Check:
 bash slurm/submit.sh qwen    # train-gold, score-gold, then per proxy train and score, then results
 bash slurm/submit.sh gemma   # independent of qwen, so both can queue at once
 squeue --me
-bash slurm/push.sh           # after the results jobs, or any time to share progress
+bash slurm/sync.sh           # after the results jobs, or any time to share progress
 ```
 
 `score-gold` scores the train, validation and test pools the proxies train
@@ -247,6 +248,21 @@ sbatch --account="$SULIS_ACCOUNT" --partition=compute --cpus-per-task=16 \
 
 ## Development
 
+Reading order: `runs.py` defines the experiment, `cli.py` and `pipeline.py`
+its stages. `habermas.py` turns the Habermas Machine data into groups,
+candidate pools and training pairs; `batches.py`, `models.py` and
+`training.py` train a reward model on them, placed by `distributed.py`;
+`scoring.py` turns a trained model into preference tensors. `selection.py`
+picks a mixture over a pool from a tensor, and `evaluation.py` grades it on
+the gold; `rob.py` is the RoB sweep. `hub.py` keeps every file on the hub,
+with its provenance.
+
+The checks CI runs:
+
 ```sh
-uv run ruff check . && uv run ruff format --check . && uv run basedpyright src tests && uv run pytest -q
+uv run ruff check . && uv run ruff format --check . && uv run pytest -q
 ```
+
+Type checks are not in CI: `uv run basedpyright src tests` needs more than
+4 GB of memory, so on a small machine check the files you changed one at a
+time.

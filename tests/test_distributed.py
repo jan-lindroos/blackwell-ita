@@ -1,5 +1,6 @@
 import os
 import socket
+from dataclasses import replace
 from pathlib import Path
 
 import pandas as pd
@@ -12,20 +13,20 @@ from torch.multiprocessing.spawn import spawn
 from torch.utils.data import default_collate
 
 from blackwell_ita import models
-from blackwell_ita.data import PreferencePairDataset
+from blackwell_ita.batches import PreferencePairDataset
 from blackwell_ita.distributed import Placement, choose_strategy, placement_for
 from blackwell_ita.models import BradleyTerryRewardModel, PairwisePreferenceModel
-from blackwell_ita.training import train_until_no_improvement
+from blackwell_ita.training import RewardModelConfiguration, train_until_no_improvement
 
 
 @pytest.mark.parametrize(
-    ("sharding", "world_size", "cuda_device_count", "training", "expected"),
+    ("configured", "world_size", "cuda_device_count", "training", "expected"),
     [
         # Any configuration runs on a CPU, for the tests and a laptop
-        ("none", 1, 0, True, "cpu"),
+        ("single_gpu", 1, 0, True, "cpu"),
         ("fsdp", 1, 0, True, "cpu"),
         ("model_parallel", 1, 0, False, "cpu"),
-        ("none", 1, 3, True, "single_gpu"),
+        ("single_gpu", 1, 3, True, "single_gpu"),
         # One process on one big GPU needs no sharding
         ("fsdp", 1, 1, True, "single_gpu"),
         ("fsdp", 3, 3, True, "fsdp"),
@@ -38,20 +39,20 @@ from blackwell_ita.training import train_until_no_improvement
     ],
 )
 def test_strategy_follows_configuration_and_world(
-    sharding, world_size, cuda_device_count, training, expected
+    configured, world_size, cuda_device_count, training, expected
 ):
     assert (
-        choose_strategy(sharding, world_size, cuda_device_count, training) == expected
+        choose_strategy(configured, world_size, cuda_device_count, training) == expected
     )
 
 
 @pytest.mark.parametrize(
-    ("sharding", "training"),
-    [("none", True), ("model_parallel", True), ("fsdp", False), ("bogus", True)],
+    ("configured", "training"),
+    [("single_gpu", True), ("model_parallel", True), ("fsdp", False)],
 )
-def test_several_processes_are_only_for_fsdp_training(sharding, training):
+def test_several_processes_are_only_for_fsdp_training(configured, training):
     with pytest.raises(ValueError):
-        choose_strategy(sharding, 3, 3, training)
+        choose_strategy(configured, 3, 3, training)
 
 
 def test_one_process_needs_no_process_group(monkeypatch):
@@ -102,24 +103,33 @@ def toy_dataset() -> PreferencePairDataset:
     return PreferencePairDataset(pairs, augment_presentation_order=True)
 
 
+# Two steps an epoch of the toy dataset
+TOY = RewardModelConfiguration(
+    name="toy",
+    model_type="pairwise",
+    encoder_name="none",
+    lora_rank=None,
+    learning_rate=0.05,
+    evaluation_interval_steps=2,
+    batch_size=4,
+    warmup_steps=1,
+    patience=10,
+    seed=0,
+)
+
+
 def train_toy(
-    model: torch.nn.Module, placement: Placement, max_steps: int, **overrides
+    model: torch.nn.Module, placement: Placement, max_epochs: int, **overrides
 ) -> None:
     dataset = toy_dataset()
     train_until_no_improvement(
         **{
             "model": model,
+            "configuration": replace(TOY, max_epochs=max_epochs),
             "train_dataset": dataset,
             "validation_loader": [default_collate(dataset.examples)],
-            "batch_size": 4,
-            "learning_rate": 0.05,
-            "warmup_steps": 1,
-            "steps_per_round": 2,
-            "patience": 10,
-            "seed": 0,
             "log_metrics": lambda row: None,
             "placement": placement,
-            "max_steps": max_steps,
         }
         | overrides
     )
@@ -138,18 +148,18 @@ def fsdp_worker(rank: int, world_size: int, port: int, directory: str) -> None:
     state_path = Path(directory) / "fsdp_state.pt"
     # Stop at step 2, as a job killed then would have, then resume to step 4
     # with a freshly built model, one micro-batch of one pair at a time
-    for max_steps in [2, 4]:
+    for max_epochs in [1, 2]:
         model = placement.prepare_for_training(ToyRewardModel())
         steps = []
         train_toy(
             model,
             placement,
-            max_steps,
+            max_epochs,
+            configuration=replace(TOY, max_epochs=max_epochs, micro_batch_size=1),
             state_path=state_path,
-            micro_batch_size=1,
             log_metrics=steps.append,
         )
-        assert steps[0]["step"] == max_steps - 1
+        assert steps[0]["step"] == 2 * max_epochs - 1
     # A real decoder: its layers shard and its loss and logits match
     from test_models import CharacterTokenizer, tiny_batch, tiny_qwen3
 
@@ -190,7 +200,7 @@ def test_two_process_fsdp_with_a_resume_matches_one_uninterrupted_process(
     training ends where one process taking whole batches does."""
     spawn(fsdp_worker, args=(2, free_port(), str(tmp_path)), nprocs=2)
     reference_path = tmp_path / "state.pt"
-    train_toy(ToyRewardModel(), Placement("cpu"), 4, state_path=reference_path)
+    train_toy(ToyRewardModel(), Placement("cpu"), 2, state_path=reference_path)
     # The last saved state holds the weights and AdamW moments after step 4
     expected = torch.load(reference_path, weights_only=True)
     sharded = torch.load(tmp_path / "fsdp_state.pt", weights_only=True)

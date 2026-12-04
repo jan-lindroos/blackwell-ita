@@ -3,8 +3,8 @@
 Where compute nodes have no internet, as assumed on Sulis, set
 ``$BLACKWELL_ITA_LOCAL_HUB`` to a directory and ``HF_HUB_OFFLINE=1``. Uploads
 then land in that directory, laid out as ``<repository>/<prefix>/<file>``,
-and reads look there first, then in the Hugging Face cache that ``prefetch``
-filled. ``push``, run where there is internet, uploads the directory, then
+and reads look there first, then in the Hugging Face cache that ``sync``
+filled. ``sync``, run where there is internet, uploads the directory, then
 refreshes the cache and removes what it uploaded, so the hub's copy, and any
 later change to it, is what jobs read from then on.
 
@@ -35,7 +35,6 @@ from huggingface_hub import (
 
 ARTIFACTS_REPOSITORY = "blackwell-ita/artifacts"
 REWARD_MODELS_REPOSITORY = "blackwell-ita/reward-models"
-DATASET_REPOSITORIES = {ARTIFACTS_REPOSITORY}
 LOCAL_HUB_VARIABLE = "BLACKWELL_ITA_LOCAL_HUB"
 PROVENANCE_KEY = "__provenance__"
 UNRECORDED = "unrecorded"
@@ -65,7 +64,7 @@ def local_hub_path(repository_id: str, filename: str, prefix: str) -> Path | Non
 
 def repository_type(repository_id: str) -> str:
     """Artifacts live in a dataset repository, checkpoints in a model one."""
-    return "dataset" if repository_id in DATASET_REPOSITORIES else "model"
+    return "dataset" if repository_id == ARTIFACTS_REPOSITORY else "model"
 
 
 def hub_file_exists(repository_id: str, filename: str, prefix: str) -> bool:
@@ -186,18 +185,20 @@ def ensure_hub_dataframe(
     return read_hub_dataframe(repository_id, filename, prefix)
 
 
-def push_local_hub(refresh_cache: Callable[[], None]) -> list[str]:
-    """Upload everything in the local hub, one commit per repository, then
-    call ``refresh_cache`` and remove the uploaded files from the local hub.
+def sync_local_hub(refresh_cache: Callable[[], None]) -> list[str]:
+    """Upload everything in the local hub, if there is one, one commit per
+    repository, then call ``refresh_cache`` and remove the uploaded files
+    from the local hub.
 
     Reads prefer the local hub, so a file left there would hide any later
     change to the hub's copy. The cache is refreshed first so that an
     offline job never finds a file in neither place. A file a job rewrote
-    during the push stays, for the next push. Returns the files pushed.
+    during the sync stays, for the next one. Returns the files pushed.
     """
     directory = local_hub()
     if directory is None:
-        raise RuntimeError(f"${LOCAL_HUB_VARIABLE} is not set")
+        refresh_cache()
+        return []
     pushed_files = {
         path: path.stat().st_mtime_ns
         for repository_id in [ARTIFACTS_REPOSITORY, REWARD_MODELS_REPOSITORY]

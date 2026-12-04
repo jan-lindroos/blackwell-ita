@@ -1,5 +1,5 @@
 import pandas as pd
-import pytest
+from conftest import fail
 
 from blackwell_ita import hub
 from blackwell_ita.hub import (
@@ -45,13 +45,15 @@ def test_without_a_local_hub_reads_go_to_the_hub(monkeypatch, tmp_path):
     assert download_hub_file(ARTIFACTS_REPOSITORY, "x", "prefix") == tmp_path / "x"
 
 
-def test_push_needs_a_local_hub(monkeypatch):
+def test_without_a_local_hub_sync_only_refreshes_the_cache(monkeypatch):
     monkeypatch.delenv(hub.LOCAL_HUB_VARIABLE, raising=False)
-    with pytest.raises(RuntimeError):
-        hub.push_local_hub(lambda: None)
+    monkeypatch.setattr(hub, "HfApi", fail)
+    refreshed = []
+    assert hub.sync_local_hub(lambda: refreshed.append(True)) == []
+    assert refreshed == [True]
 
 
-def test_push_uploads_then_refreshes_the_cache_then_empties_the_local_hub(
+def test_sync_uploads_then_refreshes_the_cache_then_empties_the_local_hub(
     offline_local_hub, monkeypatch
 ):
     upload_dataframe(ARTIFACTS_REPOSITORY, "table.parquet", pd.DataFrame(), "prefix")
@@ -69,7 +71,7 @@ def test_push_uploads_then_refreshes_the_cache_then_empties_the_local_hub(
             )
 
     monkeypatch.setattr(hub, "HfApi", RecordingApi)
-    pushed = hub.push_local_hub(
+    pushed = hub.sync_local_hub(
         lambda: events.append(
             (
                 "refresh",

@@ -4,9 +4,8 @@ import pandas as pd
 import pytest
 import torch
 
-from blackwell_ita.data import (
+from blackwell_ita.batches import (
     PreferencePairDataset,
-    assign_prompt_splits,
     evaluation_loader,
     length_grouped_batches,
     longest_batch,
@@ -14,26 +13,6 @@ from blackwell_ita.data import (
     split_datasets,
     training_batches,
 )
-
-
-def many_prompt_pairs(prompt_count: int) -> pd.DataFrame:
-    """Two pairs per prompt, the first response always preferred."""
-    return pd.DataFrame(
-        {
-            "prompt": [f"prompt {index // 2}" for index in range(2 * prompt_count)],
-            "response_a": "a",
-            "response_b": "b",
-            "preference": 1.0,
-        }
-    )
-
-
-def test_assign_prompt_splits_is_seventy_fifteen_fifteen_by_prompt():
-    split_pairs = assign_prompt_splits(many_prompt_pairs(200))
-    prompts_per_split = split_pairs.groupby("split")["prompt"].nunique()
-    assert prompts_per_split.to_dict() == {"train": 140, "validation": 30, "test": 30}
-    assert split_pairs.groupby("prompt")["split"].nunique().max() == 1
-    assert split_pairs.equals(assign_prompt_splits(many_prompt_pairs(200)))
 
 
 def test_dataset_augmentation_swaps_responses_and_flips_targets():
@@ -55,7 +34,15 @@ def test_dataset_augmentation_swaps_responses_and_flips_targets():
 
 
 def test_split_datasets_augment_only_train():
-    split_pairs = assign_prompt_splits(many_prompt_pairs(20))
+    split_pairs = pd.DataFrame(
+        {
+            "split": ["train"] * 3 + ["validation"] * 2 + ["test"],
+            "prompt": "p",
+            "response_a": "a",
+            "response_b": "b",
+            "preference": 1.0,
+        }
+    )
     datasets_by_split = split_datasets(split_pairs)
     for split_name, dataset in datasets_by_split.items():
         pair_count = int((split_pairs["split"] == split_name).sum())

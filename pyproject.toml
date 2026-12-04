@@ -12,6 +12,8 @@ dependencies = [
     "pandas",
     "peft",
     "pyarrow",
+    # rob.py's cutting-plane master problem and KL terms
+    "scipy",
     "torch",
     "tqdm",
     # 5.15 predates torch 2.13 and its Qwen3 modeling file fails to import
@@ -27,11 +29,10 @@ blackwell-ita = "blackwell_ita.cli:main"
 requires = ["uv_build>=0.9,<0.12"]
 build-backend = "uv_build"
 
-# Cluster drivers lag: PSC Bridges-2 H100 nodes run driver 560 (CUDA <= 12.6),
-# and Sulis's driver is undocumented (slurm/smoke.sbatch prints it). The
-# default PyPI torch is a CUDA-13 build that cannot initialize on such
-# drivers. Pull torch from the cu126 wheel index on Linux instead; macOS
-# keeps the PyPI build.
+# Cluster drivers lag: Sulis's driver is undocumented (a smoke job's log
+# prints it), and the default PyPI torch is a CUDA-13 build that cannot
+# initialize on an older one. Pull torch from the cu126 wheel index on Linux
+# instead; macOS keeps the PyPI build.
 [tool.uv.sources]
 torch = [
     { index = "pytorch-cu126", marker = "sys_platform == 'linux'" },

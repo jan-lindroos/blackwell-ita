@@ -7,15 +7,12 @@ import pytest
 from blackwell_ita.selection import (
     blackwell_winner,
     budgeted_nash_winner,
-    clean_policy,
     max_mean_win_rate,
     maximin,
     nash_shortfall,
     nash_target_winner,
-    paired_bootstrap_interval,
     robust_nash_winner,
     scalarised_nash,
-    target_set_winner,
     von_neumann_winner,
 )
 
@@ -92,22 +89,6 @@ def test_max_mean_win_rate_and_maximin_pick_one_candidate_each():
     preference_tensor = np.stack([majority, majority, majority, minority])
     assert max_mean_win_rate(preference_tensor).tolist() == [1.0, 0.0, 0.0]
     assert maximin(preference_tensor).tolist() == [0.0, 1.0, 0.0]
-
-
-def test_clean_policy_drops_dust_and_renormalises():
-    assert clean_policy(np.array([0.5, 1e-8, -1e-9, 0.5])).tolist() == [
-        0.5,
-        0.0,
-        0.0,
-        0.5,
-    ]
-
-
-def test_paired_bootstrap_interval_brackets_the_mean():
-    differences = np.random.default_rng(0).normal(0.1, 0.05, size=200)
-    low, high = paired_bootstrap_interval(differences)
-    assert low < differences.mean() < high
-    assert low > 0
 
 
 def test_nash_shortfall_matches_closed_forms():
@@ -195,10 +176,7 @@ def test_nash_target_sits_between_the_orthant_and_the_mean_half_space(seed):
         blackwell_winner(preference_tensor), preference_tensor
     )
     nash_value = nash_distance(nash_target_winner(preference_tensor), preference_tensor)
-    mean_value = mean_distance(
-        target_set_winner(preference_tensor, np.full((1, 3), 1 / 3), np.array([0.5])),
-        preference_tensor,
-    )
+    mean_value = mean_distance(scalarised_nash(preference_tensor), preference_tensor)
     assert orthant_value >= nash_value - 1e-6
     assert nash_value >= mean_value - 1e-6
 

@@ -2,14 +2,14 @@
 # except SULIS_ACCOUNT, which you set once, e.g. in ~/.bashrc:
 #     export SULIS_ACCOUNT=suxxx-yourproject
 # Every path lives under $BLACKWELL_ITA_WORK, in your home by default (GPFS,
-# 2 TB, no backup): the hub's results only stay local until `push.sh`.
+# 2 TB, no backup): the hub's results only stay local until `sync.sh`.
 
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 WORK="${BLACKWELL_ITA_WORK:-$HOME/blackwell-ita-work}"
 
-# Model weights and hub files, filled by prefetch.sh and read offline by jobs
+# Model weights and hub files, filled by sync.sh and read offline by jobs
 export HF_HOME="$WORK/huggingface"
-# What jobs would upload, until push.sh uploads it from the login node
+# What jobs would upload, until sync.sh uploads it from the login node
 export BLACKWELL_ITA_LOCAL_HUB="$WORK/local-hub"
 # Resumable training state; deleted once a model's checkpoint is written
 export BLACKWELL_ITA_STATE_DIR="$WORK/training-state"

@@ -3,7 +3,6 @@ from itertools import combinations, permutations
 import numpy as np
 import pandas as pd
 
-from blackwell_ita.data import assign_prompt_splits
 from blackwell_ita.generation import generate_responses
 from blackwell_ita.hub import ARTIFACTS_REPOSITORY, ensure_hub_dataframe
 from blackwell_ita.models import RewardModel
@@ -28,6 +27,8 @@ COMPARISON_COLUMNS = {
 DATA_PREFIX = "habermas-gold"
 # The paper's questions are withheld from every split, test included
 PAPER_QUESTION_COUNT = 200
+# The other questions' shares of each split
+SPLIT_FRACTIONS = {"train": 0.7, "validation": 0.15, "test": 0.15}
 # None takes every eligible question
 GROUP_COUNTS = {"train": None, "validation": 100, "test": 100, "paper": 100}
 # Pairs the gold scores per participant, every pair in the other splits
@@ -148,14 +149,13 @@ def deliberation_groups(
     rankings: pd.DataFrame,
     split_name: str,
     group_count: int | None,
-    participant_count: int = 4,
     seed: int = 1810,
 ) -> pd.DataFrame:
     """Four real participants per question in ``split_name``.
 
     Each question contributes its first opening candidate set that at least
-    ``participant_count`` participants with a written opinion ranked, and only
-    those participants are chosen. A ``group_count`` of None takes every
+    four participants with a written opinion ranked, and only those
+    participants are chosen. A ``group_count`` of None takes every
     eligible question.
     """
     random_generator = np.random.default_rng(seed)
@@ -168,7 +168,7 @@ def deliberation_groups(
         for opinions in opening_sets["opinions"]
     ]
     eligible_sets = (
-        opening_sets[opening_sets["opinions"].map(len) >= participant_count]  # pyright: ignore[reportCallIssue]
+        opening_sets[opening_sets["opinions"].map(len) >= 4]  # pyright: ignore[reportCallIssue]
         .drop_duplicates("question_id")
         .reset_index(drop=True)
     )
@@ -184,7 +184,7 @@ def deliberation_groups(
         participant_positions = sorted(
             random_generator.choice(
                 len(set_row["opinions"]),
-                size=participant_count,
+                size=4,
                 replace=False,
             )
         )
@@ -202,19 +202,29 @@ def deliberation_groups(
 
 
 def assign_habermas_splits(rankings: pd.DataFrame, seed: int = 1810) -> pd.DataFrame:
-    """Label the paper's questions "paper", then split the rest 70/15/15 by question."""
-    paper_question_ids = (
-        rankings["question_id"]
-        .drop_duplicates()
-        .sample(n=PAPER_QUESTION_COUNT, random_state=seed)
+    """Label the paper's questions "paper", then split the rest 70/15/15.
+
+    Many rankings share a question, so the split is by question: a row-level
+    split would leak.
+    """
+    question_ids = rankings["question_id"].drop_duplicates()
+    paper_question_ids = question_ids.sample(n=PAPER_QUESTION_COUNT, random_state=seed)
+    shuffled_questions = (
+        question_ids.loc[~question_ids.isin(paper_question_ids)]
+        .sample(frac=1.0, random_state=seed)
+        .tolist()
     )
-    is_paper = rankings["question_id"].isin(paper_question_ids)
-    return pd.concat(
-        [
-            assign_prompt_splits(rankings[~is_paper], "question_id"),  # pyright: ignore[reportArgumentType]
-            rankings[is_paper].assign(split="paper"),
-        ]
-    ).sort_index()
+    train_count = round(len(shuffled_questions) * SPLIT_FRACTIONS["train"])
+    validation_count = round(len(shuffled_questions) * SPLIT_FRACTIONS["validation"])
+    split_by_question = {question_id: "paper" for question_id in paper_question_ids} | {
+        question_id: "train"
+        if position < train_count
+        else "validation"
+        if position < train_count + validation_count
+        else "test"
+        for position, question_id in enumerate(shuffled_questions)
+    }
+    return rankings.assign(split=rankings["question_id"].map(split_by_question))  # pyright: ignore[reportArgumentType]
 
 
 def ensure_rankings() -> pd.DataFrame:

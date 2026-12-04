@@ -9,6 +9,7 @@ import torch
 from tqdm.auto import tqdm
 
 from blackwell_ita.hub import (
+    ARTIFACTS_REPOSITORY,
     PROVENANCE_KEY,
     download_hub_file,
     hub_file_exists,
@@ -34,8 +35,8 @@ def pairwise_preference_tensor(
     Bradley-Terry model scores each response once instead.
     """
     if model.model_type == "bradley_terry":
-        return bradley_terry_preference_tensor(
-            model, prompt, responses, device, batch_size
+        return rewards_to_preferences(
+            bradley_terry_rewards(model, prompt, responses, device, batch_size)
         )
     response_count = len(responses)
     if scored_pairs is None:
@@ -108,8 +109,10 @@ def win_rates_against(
     ``pairwise_preference_tensor``. A Bradley-Terry model scores each text once.
     """
     if model.model_type == "bradley_terry":
-        return bradley_terry_preference_tensor(
-            model, prompt, [*responses, opponent], device, batch_size
+        return rewards_to_preferences(
+            bradley_terry_rewards(
+                model, prompt, [*responses, opponent], device, batch_size
+            )
         )[:-1, -1]
     probabilities = pair_probabilities(
         model,
@@ -121,18 +124,6 @@ def win_rates_against(
     return (
         probabilities[: len(responses)] + 1.0 - probabilities[len(responses) :]
     ) / 2.0
-
-
-def bradley_terry_preference_tensor(
-    model: RewardModel,
-    prompt: str,
-    responses: list[str],
-    device: str,
-    batch_size: int = 64,
-) -> np.ndarray:
-    """Win probabilities sigmoid(r_i - r_j), shape (response, response)."""
-    rewards = bradley_terry_rewards(model, prompt, responses, device, batch_size)
-    return rewards_to_preferences(rewards)
 
 
 def rewards_to_preferences(rewards: np.ndarray) -> np.ndarray:
@@ -169,7 +160,6 @@ def bradley_terry_rewards(
 
 
 def upload_tensors(
-    repository_id: str,
     filename: str,
     tensors: dict[str, np.ndarray],
     prefix: str,
@@ -183,24 +173,25 @@ def upload_tensors(
             **tensors,  # pyright: ignore[reportArgumentType]
             **{PROVENANCE_KEY: np.array(json.dumps(provenance))},
         )
-        upload_hub_file(repository_id, local_path, prefix)
+        upload_hub_file(ARTIFACTS_REPOSITORY, local_path, prefix)
 
 
 def download_tensors(
-    repository_id: str, filename: str, prefix: str
+    filename: str, prefix: str
 ) -> tuple[dict[str, np.ndarray], dict[str, str]]:
     """Keyed tensors from an npz under ``prefix`` and the provenance it recorded,
     both empty when it does not exist."""
-    if not hub_file_exists(repository_id, filename, prefix):
+    if not hub_file_exists(ARTIFACTS_REPOSITORY, filename, prefix):
         return {}, {}
-    with np.load(download_hub_file(repository_id, filename, prefix)) as saved_tensors:
+    with np.load(
+        download_hub_file(ARTIFACTS_REPOSITORY, filename, prefix)
+    ) as saved_tensors:
         tensors = {key: saved_tensors[key] for key in saved_tensors.files}
     provenance = tensors.pop(PROVENANCE_KEY, None)
     return tensors, {} if provenance is None else json.loads(provenance.item())
 
 
 def score_with_resume[Inputs](
-    repository_id: str,
     filename: str,
     prefix: str,
     keyed_inputs: dict[str, Inputs],
@@ -208,12 +199,13 @@ def score_with_resume[Inputs](
     provenance: dict[str, str],
     checkpoint_every: int = 10,
 ) -> dict[str, np.ndarray]:
-    """Score every key missing from the hub file, checkpointing as it goes.
+    """Score every pool missing from the npz in the artifacts repository,
+    uploading it every ``checkpoint_every`` pools, so a stopped job resumes.
 
-    ``provenance`` names the models that score. A file another model scored
+    ``provenance`` names the models that score. A file other models scored
     is rescored from scratch rather than added to.
     """
-    tensors, recorded = download_tensors(repository_id, filename, prefix)
+    tensors, recorded = download_tensors(filename, prefix)
     if tensors and not is_current(recorded, provenance):
         print(f"{prefix}/{filename} was scored by other models: rescoring it")
         tensors = {}
@@ -221,5 +213,5 @@ def score_with_resume[Inputs](
     for scored_count, key in enumerate(tqdm(missing_keys, desc=filename), start=1):
         tensors[key] = score_one(keyed_inputs[key])
         if scored_count % checkpoint_every == 0 or scored_count == len(missing_keys):
-            upload_tensors(repository_id, filename, tensors, prefix, provenance)
+            upload_tensors(filename, tensors, prefix, provenance)
     return {key: tensors[key] for key in keyed_inputs}

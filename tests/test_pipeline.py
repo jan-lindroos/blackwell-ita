@@ -31,25 +31,10 @@ def test_read_complete_tensors_names_the_command_that_fills_the_gap(monkeypatch)
         )
 
 
-def test_require_on_hub_names_the_missing_file(monkeypatch):
+def test_missing_data_names_the_command_that_makes_it(monkeypatch):
     monkeypatch.setattr(pipeline, "hub_file_exists", lambda *arguments: False)
-    with pytest.raises(pipeline.MissingInputError, match="prefix/groups.parquet"):
-        pipeline.require_on_hub("repository", "groups.parquet", "prefix", "data")
-
-
-def test_only_the_gold_metrics_table_is_shared_across_splits():
-    assert pipeline.result_filename("gold_metrics", "paper") == "gold_metrics.parquet"
-    assert (
-        pipeline.result_filename("regret_summary", "paper")
-        == "regret_summary_paper.parquet"
-    )
-
-
-def test_interval_text_formats_mean_and_interval():
-    summary = pd.DataFrame(
-        {"value": [0.12345], "interval_low": [0.1], "interval_high": [0.2]}
-    )
-    assert pipeline.interval_text(summary).tolist() == ["0.123 [0.100, 0.200]"]
+    with pytest.raises(pipeline.MissingInputError, match="groups.parquet.*data"):
+        pipeline.read_data("groups.parquet")
 
 
 def welfare_values(value: float) -> dict[str, float]:

@@ -1,3 +1,6 @@
+"""Training a reward model, resumably and on any placement, and keeping the
+trained checkpoint and its metrics on the hub."""
+
 import hashlib
 import json
 import math
@@ -14,7 +17,7 @@ import torch
 import wandb
 from tqdm.auto import tqdm
 
-from blackwell_ita.data import (
+from blackwell_ita.batches import (
     Batch,
     PreferencePairDataset,
     evaluation_loader,
@@ -25,7 +28,7 @@ from blackwell_ita.data import (
     training_batches,
 )
 from blackwell_ita.distributed import (
-    SHARDINGS,
+    STRATEGIES,
     Placement,
     gradient_norm,
     placement_for,
@@ -50,16 +53,15 @@ from blackwell_ita.models import (
 )
 
 WANDB_PROJECT = "blackwell-ita-reward-models"
-STATE_DIRECTORY_VARIABLE = "BLACKWELL_ITA_STATE_DIR"
+TRAINING_STATE_DIRECTORY_VARIABLE = "BLACKWELL_ITA_STATE_DIR"
 # Configuration fields that say how a job runs, not what the model learns,
 # so changing them, say after a smoke test, keeps a model and its state
 RUNTIME_FIELDS = {
-    "gradient_checkpointing",
     "micro_batch_size",
-    "sharding",
+    "strategy",
     "gpu_count",
     "scoring_batch_size",
-    "checkpoint_interval_steps",
+    "state_save_interval_steps",
 }
 
 
@@ -70,10 +72,10 @@ class RewardModelConfiguration:
     ``batch_size`` pairs make one optimizer step, whatever the hardware:
     each of the processes takes an equal share, in micro-batches of
     ``micro_batch_size`` (the whole share when None), and accumulates
-    gradients over them. ``sharding`` and ``gpu_count`` say how the training
+    gradients over them. ``strategy`` and ``gpu_count`` say how the training
     job runs (see ``distributed``); ``gpu_count`` is also what the Slurm job
-    asks for. ``checkpoint_interval_steps`` saves resumable state between
-    validations too; it is always saved at each validation.
+    asks for. ``state_save_interval_steps`` saves resumable training state
+    between validations too; it is always saved at each validation.
     """
 
     name: str
@@ -81,37 +83,46 @@ class RewardModelConfiguration:
     encoder_name: str
     lora_rank: int | None
     learning_rate: float
-    evaluation_interval_steps: int
-    max_tokens: int = 4096
+    evaluation_interval_steps: int = 1000
+    max_tokens: int = 2048
     batch_size: int = 12
     warmup_steps: int = 100
     early_stopping_pair_count: int = 4000
     patience: int = 1
     max_epochs: int | None = None
     seed: int = 1810
-    gradient_checkpointing: bool = True
     micro_batch_size: int | None = None
-    sharding: str = "none"
+    strategy: str = "single_gpu"
     gpu_count: int = 1
     scoring_batch_size: int = 64
-    checkpoint_interval_steps: int | None = None
+    state_save_interval_steps: int | None = None
 
     def __post_init__(self) -> None:
-        if self.sharding not in SHARDINGS:
-            raise ValueError(f"{self.name}: unknown sharding {self.sharding!r}")
-        if self.sharding == "none" and self.gpu_count != 1:
-            raise ValueError(f"{self.name}: sharding none trains on one GPU")
+        if self.strategy not in STRATEGIES:
+            raise ValueError(f"{self.name}: unknown strategy {self.strategy!r}")
+        if self.strategy == "single_gpu" and self.gpu_count != 1:
+            raise ValueError(f"{self.name}: single_gpu trains on one GPU")
         # Fail at import, not on the cluster
         self.gradient_accumulation(self.processes)
 
     @property
     def processes(self) -> int:
         """Training processes: one per GPU under FSDP, otherwise one."""
-        return self.gpu_count if self.sharding == "fsdp" else 1
+        return self.gpu_count if self.strategy == "fsdp" else 1
 
     def gradient_accumulation(self, world_size: int) -> int:
-        """Micro-batches each process accumulates per optimizer step."""
-        return gradient_accumulation(self.batch_size, self.micro_batch_size, world_size)
+        """Micro-batches each of ``world_size`` processes accumulates per
+        optimizer step, taking its share whole without ``micro_batch_size``."""
+        micro_batch_size = self.micro_batch_size or max(
+            1, self.batch_size // world_size
+        )
+        accumulation, remainder = divmod(self.batch_size, micro_batch_size * world_size)
+        if remainder or accumulation == 0:
+            raise ValueError(
+                f"{self.name}: a batch of {self.batch_size} does not split into"
+                f" micro-batches of {micro_batch_size} on {world_size} processes"
+            )
+        return accumulation
 
     @property
     def checkpoint_filename(self) -> str:
@@ -120,8 +131,8 @@ class RewardModelConfiguration:
 
     @property
     def training_state_filename(self) -> str:
-        """Resumable mid-training state filename, on local disk only."""
-        return f"{self.name}_resume_state.pt"
+        """Resumable training state filename, on local disk only."""
+        return f"{self.name}_training_state.pt"
 
     @property
     def metrics_filename(self) -> str:
@@ -145,24 +156,6 @@ def training_key(
     return hashlib.sha256(
         json.dumps([settings, sources], sort_keys=True).encode()
     ).hexdigest()[:12]
-
-
-def gradient_accumulation(
-    batch_size: int, micro_batch_size: int | None, world_size: int
-) -> int:
-    """Micro-batches each of ``world_size`` processes takes from a batch.
-
-    Without ``micro_batch_size`` each process takes its share in one.
-    """
-    if micro_batch_size is None:
-        micro_batch_size = max(1, batch_size // world_size)
-    accumulation, remainder = divmod(batch_size, micro_batch_size * world_size)
-    if remainder or accumulation == 0:
-        raise ValueError(
-            f"a batch of {batch_size} does not split into micro-batches"
-            f" of {micro_batch_size} on {world_size} processes"
-        )
-    return accumulation
 
 
 def evaluate(
@@ -191,14 +184,6 @@ def evaluate(
         ).item(),
         "decisive_accuracy": correct[decisive].float().mean().item(),
         "decisive_count": int(decisive.sum().item()),
-    }
-
-
-def logged_metrics(split_name: str, metrics: dict[str, float]) -> dict[str, float]:
-    """Loss and decisive accuracy as wandb keys under ``split_name/``."""
-    return {
-        f"{split_name}/{metric_name}": metrics[metric_name]
-        for metric_name in ("loss", "decisive_accuracy")
     }
 
 
@@ -281,10 +266,13 @@ def load_training_state(
         if placement.is_main and path is not None and path.exists()
         else None
     )
-    if saved_state is not None and saved_state["progress"]["identity"] != identity:
+    saved_identity = (
+        None if saved_state is None else saved_state["progress"].get("identity")
+    )
+    if saved_state is not None and saved_identity != identity:
         print(
             f"discarding {path}: it was saved with other settings or labels"
-            f" ({saved_state['progress']['identity']}, now {identity})"
+            f" ({saved_identity}, now {identity})"
         )
         saved_state = None
     resumed = placement.broadcast(
@@ -309,46 +297,47 @@ def load_training_state(
 
 def train_until_no_improvement(
     model: RewardModel,
+    configuration: RewardModelConfiguration,
     train_dataset: PreferencePairDataset,
     validation_loader: Iterable[Batch],
-    batch_size: int,
-    learning_rate: float,
-    warmup_steps: int,
-    steps_per_round: int,
-    patience: int,
-    seed: int,
     log_metrics: Callable[[dict], None],
     placement: Placement | None = None,
-    micro_batch_size: int | None = None,
     state_path: Path | None = None,
     state_identity: str = "",
-    checkpoint_interval_steps: int | None = None,
-    max_steps: int | None = None,
 ) -> float:
-    """Train, validating every ``steps_per_round`` steps, until ``patience``
-    validations pass without a new best decisive accuracy, or ``max_steps``
-    steps are taken. Restores the best trainable weights and returns the
-    best accuracy.
+    """Train, validating every ``evaluation_interval_steps`` steps, until
+    ``patience`` validations pass without a new best decisive accuracy, or
+    ``max_epochs`` epochs are done. Restores the best trainable weights and
+    returns the best accuracy.
 
     Every step is one ``batch_size`` batch, split over the processes and
-    their micro-batches. With ``state_path``, resumable state is saved there
-    at each validation and every ``checkpoint_interval_steps``, recording
-    ``state_identity``. A state already there with the same identity is
-    resumed from, continuing exactly as an uninterrupted run would. Without
-    ``placement`` it trains on the CPU.
+    their micro-batches. With ``state_path``, resumable training state is
+    saved there at each validation and every ``state_save_interval_steps``,
+    recording ``state_identity``. A state already there with the same
+    identity is resumed from, continuing exactly as an uninterrupted run
+    would. Without ``placement`` it trains on the CPU.
     """
     if placement is None:
         placement = Placement("cpu")
-    accumulation = gradient_accumulation(
-        batch_size, micro_batch_size, placement.world_size
-    )
+    accumulation = configuration.gradient_accumulation(placement.world_size)
     part_count = placement.world_size * accumulation
+    batch_size = configuration.batch_size
+    max_steps = (
+        None
+        if configuration.max_epochs is None
+        else configuration.max_epochs
+        * full_batches_per_epoch(train_dataset, batch_size)
+    )
+    save_interval = configuration.state_save_interval_steps
     optimizer = torch.optim.AdamW(
         [parameter for parameter in model.parameters() if parameter.requires_grad],
-        lr=learning_rate,
+        lr=configuration.learning_rate,
     )
     scheduler = torch.optim.lr_scheduler.LambdaLR(
-        optimizer, lambda scheduler_step: min(1.0, (scheduler_step + 1) / warmup_steps)
+        optimizer,
+        lambda scheduler_step: min(
+            1.0, (scheduler_step + 1) / configuration.warmup_steps
+        ),
     )
     # Fail in the first minute, not hours in, if the worst micro-batch does
     # not fit. Gradient checkpointing only engages in training mode. Its
@@ -373,12 +362,14 @@ def train_until_no_improvement(
     step = progress["step"]
     best_validation_accuracy = progress["best_validation_accuracy"]
     rounds_without_improvement = progress["rounds_without_improvement"]
-    batches = training_batches(train_dataset, batch_size, seed, start_step=step)
+    batches = training_batches(
+        train_dataset, batch_size, configuration.seed, start_step=step
+    )
     progress_bar = tqdm(
         total=max_steps, initial=step, desc="steps", disable=not placement.is_main
     )
     model.train()
-    while rounds_without_improvement < patience and (
+    while rounds_without_improvement < configuration.patience and (
         max_steps is None or step < max_steps
     ):
         micro_batches = split_batch(next(batches), part_count)[
@@ -396,7 +387,9 @@ def train_until_no_improvement(
                 "train/learning_rate": scheduler.get_last_lr()[0],
             }
         )
-        validates = step % steps_per_round == 0 or step == max_steps
+        validates = (
+            step % configuration.evaluation_interval_steps == 0 or step == max_steps
+        )
         if validates:
             # Free the gradients first: on a 4B fp32 model they are 15 GiB
             optimizer.zero_grad(set_to_none=True)
@@ -407,7 +400,13 @@ def train_until_no_improvement(
             )
             model.train()
             log_metrics(
-                {"step": step} | logged_metrics("early_stopping", validation_metrics)
+                {
+                    "step": step,
+                    "early_stopping/loss": validation_metrics["loss"],
+                    "early_stopping/decisive_accuracy": validation_metrics[
+                        "decisive_accuracy"
+                    ],
+                }
             )
             validation_accuracy = validation_metrics["decisive_accuracy"]
             if (
@@ -421,11 +420,7 @@ def train_until_no_improvement(
                 # A NaN validation loss lands here too, so divergence exhausts patience
                 rounds_without_improvement += 1
         if state_path is not None and (
-            validates
-            or (
-                checkpoint_interval_steps is not None
-                and step % checkpoint_interval_steps == 0
-            )
+            validates or (save_interval is not None and step % save_interval == 0)
         ):
             save_training_state(
                 state_path,
@@ -463,12 +458,6 @@ def train_reward_model(
     """
     torch.manual_seed(configuration.seed)
     datasets_by_split = split_datasets(pairs)
-    evaluation_loaders = {
-        split_name: evaluation_loader(
-            datasets_by_split[split_name], configuration.batch_size
-        )
-        for split_name in ("validation", "test")
-    }
     validation_dataset = datasets_by_split["validation"]
     early_stopping_indices = sorted(
         np.random.default_rng(configuration.seed)
@@ -479,36 +468,33 @@ def train_reward_model(
         )
         .tolist()
     )
-    early_stopping_loader = evaluation_loader(
-        validation_dataset, configuration.batch_size, early_stopping_indices
-    )
     # Every rank seeds alike, so the fresh head and adapters start identical
     model = placement.prepare_for_training(build_model(configuration, placement))
     train_until_no_improvement(
         model,
+        configuration,
         datasets_by_split["train"],
-        early_stopping_loader,
-        configuration.batch_size,
-        configuration.learning_rate,
-        configuration.warmup_steps,
-        steps_per_round=configuration.evaluation_interval_steps,
-        patience=configuration.patience,
-        seed=configuration.seed,
-        log_metrics=log_metrics,
-        placement=placement,
-        micro_batch_size=configuration.micro_batch_size,
-        state_path=state_path,
-        state_identity=state_identity,
-        checkpoint_interval_steps=configuration.checkpoint_interval_steps,
-        max_steps=None
-        if configuration.max_epochs is None
-        else configuration.max_epochs
-        * full_batches_per_epoch(datasets_by_split["train"], configuration.batch_size),
+        evaluation_loader(
+            validation_dataset, configuration.batch_size, early_stopping_indices
+        ),
+        log_metrics,
+        placement,
+        state_path,
+        state_identity,
     )
     split_metrics = []
-    for split_name, split_loader in evaluation_loaders.items():
-        metrics = evaluate(model, split_loader, placement.device)
-        log_metrics(logged_metrics(f"final_{split_name}", metrics))
+    for split_name in ["validation", "test"]:
+        metrics = evaluate(
+            model,
+            evaluation_loader(datasets_by_split[split_name], configuration.batch_size),
+            placement.device,
+        )
+        log_metrics(
+            {
+                f"final_{split_name}/{name}": metrics[name]
+                for name in ["loss", "decisive_accuracy"]
+            }
+        )
         split_metrics.append({"split": split_name} | metrics | asdict(configuration))
     best_state, _ = placement.full_state(model)
     return model, best_state, pd.DataFrame(split_metrics)
@@ -522,24 +508,15 @@ def build_model(
         configuration.encoder_name,
         configuration.max_tokens,
         configuration.lora_rank,
-        configuration.gradient_checkpointing,
         device_map=placement.device_map,
     )
 
 
-def training_placement(configuration: RewardModelConfiguration) -> Placement:
-    """Where this process trains ``configuration``."""
-    return placement_for(configuration.sharding, training=True)
-
-
-def inference_placement(configuration: RewardModelConfiguration) -> Placement:
-    """Where ``configuration``'s checkpoint scores, always in one process."""
-    return placement_for(configuration.sharding, training=False)
-
-
-def state_directory(configuration: RewardModelConfiguration, prefix: str) -> Path:
-    """Local resumable state, under ``$BLACKWELL_ITA_STATE_DIR``."""
-    root = os.environ.get(STATE_DIRECTORY_VARIABLE) or (
+def training_state_directory(
+    configuration: RewardModelConfiguration, prefix: str
+) -> Path:
+    """Local resumable training state, under ``$BLACKWELL_ITA_STATE_DIR``."""
+    root = os.environ.get(TRAINING_STATE_DIRECTORY_VARIABLE) or (
         Path.home() / ".cache" / "blackwell-ita" / "training-state"
     )
     return Path(root) / prefix / configuration.name
@@ -584,7 +561,7 @@ def ensure_trained(
     """Train and upload the checkpoint and metrics unless the hub has them,
     current for ``sources``, the identities of the models labelling ``pairs``.
 
-    Resumable state lives in ``state_directory`` until the checkpoint is
+    Resumable state lives in ``training_state_directory`` until the checkpoint is
     uploaded; a rerun, such as a requeued Slurm job, resumes from it. Only
     rank 0 logs and uploads. Returns the validation and test metrics.
     """
@@ -593,8 +570,8 @@ def ensure_trained(
             REWARD_MODELS_REPOSITORY, configuration.metrics_filename, prefix
         )
     key = training_key(configuration, sources)
-    placement = training_placement(configuration)
-    directory = state_directory(configuration, prefix)
+    placement = placement_for(configuration.strategy, training=True)
+    directory = training_state_directory(configuration, prefix)
     log_metrics: Callable[[dict], None] = lambda row: None
     wandb_run = None
     if placement.is_main:

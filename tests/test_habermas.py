@@ -14,7 +14,6 @@ from blackwell_ita.habermas import (
     gold_pairs,
     habermas_pairs,
     habermas_prompt,
-    rank_preference,
     round_winners,
     scoring_inputs,
     style_examples,
@@ -78,14 +77,6 @@ def test_usable_rankings_keeps_only_complete_human_rankings():
     ranking = rankings.iloc[0]
     assert ranking["statements"] == ["a", "b", "c"]
     assert ranking["ranks"] == [1, 0, 1]
-
-
-def test_rank_preference_prefers_the_lower_rank_and_ties_at_half():
-    assert [rank_preference(0, 1), rank_preference(2, 1), rank_preference(1, 1)] == [
-        1.0,
-        0.0,
-        0.5,
-    ]
 
 
 def ranking_frame() -> pd.DataFrame:

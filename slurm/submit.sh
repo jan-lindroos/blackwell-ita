@@ -21,10 +21,9 @@ while read -r name after kind gpus processes time rest; do
         --nodes=1 --ntasks-per-node=1 --mem-per-cpu="$MEM_PER_CPU"
         --export=ALL,NPROC="$processes"
     )
-    script=slurm/stage.sbatch
     case "$kind" in
         gpu) flags+=(--partition="$GPU_PARTITION") ;;
-        smoke) flags+=(--partition="$DEVEL_PARTITION"); script=slurm/smoke.sbatch ;;
+        smoke) flags+=(--partition="$DEVEL_PARTITION"); arguments+=(--output "$WORK/smoke.tsv") ;;
         cpu) flags+=(--partition="$CPU_PARTITION" --cpus-per-task=16) ;;
     esac
     if [ "$gpus" -gt 0 ]; then
@@ -35,7 +34,7 @@ while read -r name after kind gpus processes time rest; do
         for needed in ${after//,/ }; do dependency+=":${job_ids[$needed]}"; done
         flags+=(--dependency="$dependency")
     fi
-    job_id=$(sbatch --parsable "${flags[@]}" "$REPO/$script" "${arguments[@]}")
+    job_id=$(sbatch --parsable "${flags[@]}" "$REPO/slurm/stage.sbatch" "${arguments[@]}")
     job_ids[$name]=${job_id%%;*}
     echo "$name: job ${job_ids[$name]} (${gpus} GPUs, $time) ${arguments[*]}"
 done < <(blackwell-ita jobs "${listing[@]}")

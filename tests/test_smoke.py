@@ -3,14 +3,8 @@ import pytest
 # The autouse fixture swaps in a tiny decoder and character tokenizer
 from test_models import tiny_backbone  # noqa: F401
 
-from blackwell_ita.smoke import COLUMNS, smoke_test, synthetic_batch
+from blackwell_ita.smoke import COLUMNS, smoke_test
 from blackwell_ita.training import RewardModelConfiguration
-
-
-def test_synthetic_pairs_fill_the_token_budget():
-    batch = synthetic_batch(2, 50)
-    assert len(batch["target"]) == 2
-    assert len(batch["first_response"][0].split()) == 50
 
 
 @pytest.mark.parametrize("model_type", ["pairwise", "bradley_terry"])

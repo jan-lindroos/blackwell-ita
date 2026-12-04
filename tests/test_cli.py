@@ -9,18 +9,6 @@ from blackwell_ita import cli, pipeline
 from blackwell_ita.runs import RUNS, smoke_jobs, stage_jobs
 
 
-def parse(*arguments: str):
-    return cli.build_parser().parse_args(arguments)
-
-
-def test_scoring_defaults_to_every_split_the_stage_scores():
-    assert parse("score-gold", "--run", "gemma").split == pipeline.SPLITS
-    assert parse(
-        "score-proxy", "--run", "qwen", "--proxy", "llama3_1b_pairwise"
-    ).split == ["test", "paper"]
-    assert parse("results", "--run", "gemma").split == "test"
-
-
 @pytest.mark.parametrize(
     "arguments",
     [
@@ -114,8 +102,8 @@ def test_jobs_lists_one_line_per_stage(capsys):
 
 
 def test_every_slurm_job_parses_as_the_sbatch_script_runs_it():
-    # submit.sh reads each line's arguments after the six job fields, and
-    # smoke.sbatch adds where to write the table
+    # submit.sh reads each line's arguments after the six job fields, adds
+    # where a smoke test writes its table, and stage.sbatch runs them
     for job in [job for run in RUNS.values() for job in stage_jobs(run)] + smoke_jobs():
         arguments = job.line().split()[6:]
         if job.kind == "smoke":

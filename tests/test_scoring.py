@@ -120,12 +120,10 @@ def test_score_with_resume_scores_only_missing_keys_and_checkpoints(
         scoring,
         "upload_tensors",
         lambda *arguments: (
-            uploads.append(len(arguments[2])) or upload_tensors(*arguments)
+            uploads.append(len(arguments[1])) or upload_tensors(*arguments)
         ),
     )
-    upload_tensors(
-        "repository", "tensors.npz", {"done": np.zeros(1)}, "prefix", {"gold": "a"}
-    )
+    upload_tensors("tensors.npz", {"done": np.zeros(1)}, "prefix", {"gold": "a"})
     scored_inputs = []
 
     def score_one(value: float) -> np.ndarray:
@@ -133,7 +131,6 @@ def test_score_with_resume_scores_only_missing_keys_and_checkpoints(
         return np.full(1, value)
 
     tensors = score_with_resume(
-        "repository",
         "tensors.npz",
         "prefix",
         {"done": 9.0, "first": 1.0, "second": 2.0, "third": 3.0},
@@ -145,17 +142,14 @@ def test_score_with_resume_scores_only_missing_keys_and_checkpoints(
     assert list(tensors) == ["done", "first", "second", "third"]
     assert tensors["done"].tolist() == [0.0]
     assert uploads == [3, 4]
-    saved, provenance = download_tensors("repository", "tensors.npz", "prefix")
+    saved, provenance = download_tensors("tensors.npz", "prefix")
     assert set(saved) == {"done", "first", "second", "third"}
     assert provenance == {"gold": "a"}
 
 
 def test_score_with_resume_rescores_from_scratch_for_another_model(offline_local_hub):
-    upload_tensors(
-        "repository", "tensors.npz", {"done": np.zeros(1)}, "prefix", {"gold": "a"}
-    )
+    upload_tensors("tensors.npz", {"done": np.zeros(1)}, "prefix", {"gold": "a"})
     tensors = score_with_resume(
-        "repository",
         "tensors.npz",
         "prefix",
         {"done": 9.0, "first": 1.0},
@@ -163,4 +157,4 @@ def test_score_with_resume_rescores_from_scratch_for_another_model(offline_local
         {"gold": "b"},
     )
     assert tensors["done"].tolist() == [9.0]
-    assert download_tensors("repository", "tensors.npz", "prefix")[1] == {"gold": "b"}
+    assert download_tensors("tensors.npz", "prefix")[1] == {"gold": "b"}

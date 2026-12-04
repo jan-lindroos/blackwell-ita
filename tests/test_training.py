@@ -10,7 +10,7 @@ import torch
 from test_models import tiny_backbone  # noqa: F401
 
 from blackwell_ita import training
-from blackwell_ita.data import PreferencePairDataset
+from blackwell_ita.batches import PreferencePairDataset
 from blackwell_ita.distributed import Placement
 from blackwell_ita.hub import UNRECORDED
 from blackwell_ita.runs import GEMMA_RUN, QWEN_RUN
@@ -18,9 +18,7 @@ from blackwell_ita.training import (
     RewardModelConfiguration,
     ensure_trained,
     evaluate,
-    gradient_accumulation,
     load_trained,
-    logged_metrics,
     train_until_no_improvement,
     trained_identity,
     training_key,
@@ -69,18 +67,28 @@ def tiny_train_dataset() -> PreferencePairDataset:
     return PreferencePairDataset(pairs, augment_presentation_order=False)
 
 
+# Validates every two steps, and stops after two validations without a new best
+SCRIPTED = RewardModelConfiguration(
+    name="scripted",
+    model_type="pairwise",
+    encoder_name="none",
+    lora_rank=None,
+    learning_rate=0.1,
+    evaluation_interval_steps=2,
+    batch_size=2,
+    warmup_steps=1,
+    patience=2,
+    seed=0,
+)
+
+
 def run_training(model: torch.nn.Module, **overrides) -> float:
     return train_until_no_improvement(
         **{
             "model": model,
+            "configuration": SCRIPTED,
             "train_dataset": tiny_train_dataset(),
             "validation_loader": [validation_batch()],
-            "batch_size": 2,
-            "learning_rate": 0.1,
-            "warmup_steps": 1,
-            "steps_per_round": 2,
-            "patience": 2,
-            "seed": 0,
             "log_metrics": lambda row: None,
         }
         | overrides
@@ -173,7 +181,7 @@ def test_state_saved_with_other_settings_is_discarded(tmp_path, monkeypatch, cap
         ScriptedModel([0.1, 0.2, 0.3]),
         state_path=state_path,
         state_identity="b",
-        max_steps=6,
+        configuration=replace(SCRIPTED, max_epochs=6),
         log_metrics=lambda row: steps.append(row["step"]),
     )
     assert steps[0] == 1
@@ -192,8 +200,8 @@ def test_resumable_state_is_also_saved_between_validations(tmp_path, monkeypatch
     monkeypatch.setattr(training, "save_training_state", record_save)
     run_training(
         ScriptedModel([0.1, 0.2, 0.3]),
-        max_steps=5,
-        checkpoint_interval_steps=3,
+        # The tiny dataset makes one batch, so an epoch is a step
+        configuration=replace(SCRIPTED, max_epochs=5, state_save_interval_steps=3),
         state_path=tmp_path / "state.pt",
     )
     assert saved_steps == [2, 3, 4, 5]
@@ -233,22 +241,17 @@ def test_gradient_accumulation_matches_one_whole_batch(micro_batch_size):
         run_training(
             model,
             train_dataset=four_pair_dataset(),
-            batch_size=4,
-            micro_batch_size=micro_batch,
-            max_steps=4,
-            patience=10,
-            steps_per_round=4,
+            configuration=replace(
+                SCRIPTED,
+                batch_size=4,
+                micro_batch_size=micro_batch,
+                max_epochs=2,
+                patience=10,
+                evaluation_interval_steps=4,
+            ),
         )
         weights.append(model.weight.item())
     assert weights[0] == pytest.approx(weights[1], abs=1e-6)
-
-
-def test_a_batch_that_does_not_split_into_micro_batches_is_rejected():
-    with pytest.raises(ValueError):
-        gradient_accumulation(12, 5, 1)
-    assert gradient_accumulation(12, 2, 3) == 2
-    assert gradient_accumulation(8, 1, 1) == 8
-    assert gradient_accumulation(12, None, 3) == 1
 
 
 class FixedLogitModel(torch.nn.Module):
@@ -272,14 +275,6 @@ def test_evaluate_counts_only_decisive_pairs():
             torch.tensor([1.0, 0.0, 0.5, 0.25, 0.75]),
         ).item()
     )
-
-
-def test_logged_metrics_keys_loss_and_accuracy_by_split():
-    metrics = {"loss": 0.5, "decisive_accuracy": 0.8, "decisive_count": 10}
-    assert logged_metrics("test", metrics) == {
-        "test/loss": 0.5,
-        "test/decisive_accuracy": 0.8,
-    }
 
 
 def test_ensure_trained_skips_training_when_the_checkpoint_is_on_the_hub(monkeypatch):
@@ -307,7 +302,7 @@ def metrics_recording(monkeypatch, provenance: dict[str, str] | None) -> None:
 
 
 def test_a_model_is_current_only_for_its_settings_and_labels(monkeypatch):
-    proxy = QWEN_RUN.proxies[0]
+    proxy = QWEN_RUN.proxies["llama3_1b_bradley_terry"]
     key = training_key(proxy, {"gold": "g1"})
     metrics_recording(monkeypatch, {proxy.name: f"{key}-digest"})
     assert trained_identity(proxy, "prefix", {"gold": "g1"}) == f"{key}-digest"
@@ -327,7 +322,7 @@ def test_a_model_is_current_only_for_its_settings_and_labels(monkeypatch):
 def test_a_model_from_before_identities_is_current_only_with_sources_like_it(
     monkeypatch,
 ):
-    proxy = QWEN_RUN.proxies[0]
+    proxy = QWEN_RUN.proxies["llama3_1b_bradley_terry"]
     metrics_recording(monkeypatch, None)
     assert trained_identity(proxy, "prefix", {"gold": UNRECORDED}) == UNRECORDED
     assert trained_identity(proxy, "prefix", {"gold": "g1"}) is None
@@ -337,7 +332,11 @@ def test_train_until_no_improvement_stops_at_the_step_cap():
     # Accuracy keeps improving, so only the cap ends training, midway through a round
     model = ScriptedModel([0.1, 0.2, 0.3])
     logged_rows = []
-    run_training(model, max_steps=5, log_metrics=logged_rows.append)
+    run_training(
+        model,
+        configuration=replace(SCRIPTED, max_epochs=5),
+        log_metrics=logged_rows.append,
+    )
     assert [row["step"] for row in logged_rows if "train/loss" in row] == list(
         range(1, 6)
     )

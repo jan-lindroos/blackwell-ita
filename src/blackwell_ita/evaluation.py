@@ -14,11 +14,11 @@ from blackwell_ita.selection import (
     best_of_n,
     blackwell_winner,
     budgeted_nash_winner,
+    geometric_mean,
     max_mean_win_rate,
     maximin,
     nash_shortfall,
     nash_target_winner,
-    paired_bootstrap_interval,
     robust_nash_winner,
     scalarised_nash,
     uniform_policy,
@@ -57,12 +57,10 @@ def comparator_profiles(
 
 def welfare_values(profiles: np.ndarray) -> dict[str, np.ndarray]:
     """The three welfare indices of each comparator's profile."""
-    with np.errstate(divide="ignore"):
-        geometric_means = np.exp(np.log(profiles).mean(axis=1))
     return {
         "egalitarian": profiles.min(axis=1),
         "utilitarian": profiles.mean(axis=1),
-        "nash": geometric_means,
+        "nash": geometric_mean(profiles, axis=1),
     }
 
 
@@ -114,36 +112,34 @@ def blackwell_loss(
 
 
 def selection_policies(
-    selector_tensor: np.ndarray,
+    proxy_tensor: np.ndarray,
     bradley_terry: bool,
     nash_level: float,
     error_budget: float = 0.0,
     method_names: list[str] | None = None,
 ) -> dict[str, np.ndarray]:
-    """Each method's mixture over the pool, selecting on the selector's tensor.
+    """Each method's mixture over the pool, selecting on the proxy's tensor.
 
     ``nash_level`` is the level of the Nash target and ``error_budget`` the
     budget of the robust Nash algorithm. Best-of-N runs only for a
-    Bradley-Terry selector, on the rewards its tensor encodes.
+    Bradley-Terry proxy, on the rewards its tensor encodes.
     ``method_names`` restricts the methods that run.
     """
-    selectors = {
-        "uniform": lambda: uniform_policy(selector_tensor.shape[1]),
-        "max_mean_win_rate": lambda: max_mean_win_rate(selector_tensor),
-        "maximin": lambda: maximin(selector_tensor),
-        "blackwell": lambda: blackwell_winner(selector_tensor),
-        "scalarised_nash": lambda: scalarised_nash(selector_tensor),
-        "blackwell_nash": lambda: nash_target_winner(selector_tensor, nash_level),
-        "robust_nash": lambda: robust_nash_winner(selector_tensor),
-        "budgeted_nash": lambda: budgeted_nash_winner(selector_tensor, error_budget),
+    methods = {
+        "uniform": lambda: uniform_policy(proxy_tensor.shape[1]),
+        "max_mean_win_rate": lambda: max_mean_win_rate(proxy_tensor),
+        "maximin": lambda: maximin(proxy_tensor),
+        "blackwell": lambda: blackwell_winner(proxy_tensor),
+        "scalarised_nash": lambda: scalarised_nash(proxy_tensor),
+        "blackwell_nash": lambda: nash_target_winner(proxy_tensor, nash_level),
+        "robust_nash": lambda: robust_nash_winner(proxy_tensor),
+        "budgeted_nash": lambda: budgeted_nash_winner(proxy_tensor, error_budget),
     }
     if bradley_terry:
-        selectors["best_of_n"] = lambda: best_of_n(
-            preferences_to_rewards(selector_tensor)
-        )
+        methods["best_of_n"] = lambda: best_of_n(preferences_to_rewards(proxy_tensor))
     return {
         method_name: select()
-        for method_name, select in selectors.items()
+        for method_name, select in methods.items()
         if method_names is None or method_name in method_names
     }
 
@@ -170,39 +166,42 @@ def subgroup_label(subgroup: tuple[int, ...]) -> str:
 
 def method_results(
     groups: pd.DataFrame,
-    selector_tensors: dict[str, np.ndarray],
+    proxy_tensors: dict[str, np.ndarray],
     gold_tensors: dict[str, np.ndarray],
-    selector_name: str,
+    proxy_name: str,
     subgroups: list[tuple[int, ...]],
     bradley_terry: bool = False,
     method_names: list[str] | None = None,
 ) -> pd.DataFrame:
-    """Welfare regret of every method per instance, selecting on the selector and grading on the gold.
+    """Welfare regret of every method per instance, selecting on the proxy and grading on the gold.
+
+    The proxy may be the gold itself, as a reference; ``proxy_name`` fills
+    the ``selector`` column.
 
     An instance is a question and a subgroup of its participants, and selection
     and grading see only the subgroup. The Nash target's level is the gold
-    optimum and the error budget is the selector's model error against the
+    optimum and the error budget is the proxy's model error against the
     gold. Methods with a target also record their Blackwell regret.
     """
     result_rows = []
     for question_id in groups["question_id"]:
         for subgroup in subgroups:
-            selector_tensor = selector_tensors[question_id][list(subgroup)]
+            proxy_tensor = proxy_tensors[question_id][list(subgroup)]
             gold_tensor = gold_tensors[question_id][list(subgroup)]
             optima = welfare_optima(gold_tensor)
             losses = optimal_losses(optima)
             policies = selection_policies(
-                selector_tensor,
+                proxy_tensor,
                 bradley_terry,
                 optima["nash"],
-                float(model_error(selector_tensor, gold_tensor).max()),
+                float(model_error(proxy_tensor, gold_tensor).max()),
                 method_names,
             )
             for method_name, policy in policies.items():
                 target = METHOD_TARGETS.get(method_name)
                 result_rows.append(
                     {
-                        "selector": selector_name,
+                        "selector": proxy_name,
                         "subgroup": subgroup_label(subgroup),
                         "group_size": len(subgroup),
                         "question_id": question_id,
@@ -221,9 +220,9 @@ def method_results(
     return pd.DataFrame(result_rows)
 
 
-def model_error(selector_tensor: np.ndarray, gold_tensor: np.ndarray) -> np.ndarray:
+def model_error(proxy_tensor: np.ndarray, gold_tensor: np.ndarray) -> np.ndarray:
     """Each group's root mean square error over uniformly drawn ordered pairs."""
-    return np.sqrt(((selector_tensor - gold_tensor) ** 2).mean(axis=(1, 2)))
+    return np.sqrt(((proxy_tensor - gold_tensor) ** 2).mean(axis=(1, 2)))
 
 
 def kind_subsets(
@@ -255,7 +254,7 @@ def kind_subsets(
 
 def pool_size_results(
     groups: pd.DataFrame,
-    selector_tensors: dict[str, np.ndarray],
+    proxy_tensors: dict[str, np.ndarray],
     gold_tensors: dict[str, np.ndarray],
     candidate_kinds: dict[str, np.ndarray],
     pool_sizes: list[int],
@@ -274,7 +273,7 @@ def pool_size_results(
     random_generator = np.random.default_rng(seed)
     result_rows = []
     for question_id in groups["question_id"]:
-        selector_tensor = selector_tensors[question_id]
+        proxy_tensor = proxy_tensors[question_id]
         gold_tensor = gold_tensors[question_id]
         kinds = candidate_kinds[question_id]
         kind_names = sorted(set(kinds))
@@ -289,7 +288,7 @@ def pool_size_results(
             deployed: dict[str, np.ndarray] = {}
             for subset in subsets:
                 policies = selection_policies(
-                    selector_tensor[:, subset][:, :, subset],
+                    proxy_tensor[:, subset][:, :, subset],
                     bradley_terry,
                     optima["nash"],
                     method_names=MAIN_METHODS,
@@ -307,7 +306,7 @@ def pool_size_results(
 
 def targeting_results(
     groups: pd.DataFrame,
-    selector_tensors: dict[str, np.ndarray],
+    proxy_tensors: dict[str, np.ndarray],
     gold_tensors: dict[str, np.ndarray],
     candidate_kinds: dict[str, np.ndarray],
     levels: dict[str, dict[str, int]],
@@ -336,7 +335,7 @@ def targeting_results(
                 gold_tensor = gold_tensors[question_id][:, subset][:, :, subset]
                 optima = welfare_optima(gold_tensor)
                 policies = selection_policies(
-                    selector_tensors[question_id][:, subset][:, :, subset],
+                    proxy_tensors[question_id][:, subset][:, :, subset],
                     bradley_terry,
                     optima["nash"],
                     method_names=MAIN_METHODS,
@@ -358,10 +357,10 @@ def targeting_results(
     return pd.DataFrame(result_rows)
 
 
-def accuracy(selector_tensor: np.ndarray, gold_tensor: np.ndarray) -> float:
-    """Share of the gold's ordered pairs with a preference that the selector orders the same way."""
+def accuracy(proxy_tensor: np.ndarray, gold_tensor: np.ndarray) -> float:
+    """Share of the gold's ordered pairs with a preference that the proxy orders the same way."""
     preferred = gold_tensor != 0.5
-    return float(((selector_tensor > 0.5) == (gold_tensor > 0.5))[preferred].mean())
+    return float(((proxy_tensor > 0.5) == (gold_tensor > 0.5))[preferred].mean())
 
 
 def paired_gaps(results: pd.DataFrame, group_columns: list[str]) -> pd.DataFrame:
@@ -417,3 +416,18 @@ def bootstrap_summary(
             }
         )
     return pd.DataFrame(summary_rows)
+
+
+def paired_bootstrap_interval(
+    differences: np.ndarray, sample_count: int = 10000, seed: int = 1810
+) -> tuple[float, float]:
+    """95% interval of the mean paired difference, resampling instances."""
+    random_generator = np.random.default_rng(seed)
+    resampling_weights = random_generator.multinomial(
+        len(differences),
+        np.full(len(differences), 1.0 / len(differences)),
+        size=sample_count,
+    )
+    resampled_means = resampling_weights @ differences / len(differences)
+    low, high = np.quantile(resampled_means, [0.025, 0.975])
+    return float(low), float(high)

@@ -14,8 +14,8 @@ from pathlib import Path
 
 import torch
 
-from blackwell_ita.data import Batch, split_batch
-from blackwell_ita.distributed import Placement, choose_strategy
+from blackwell_ita.batches import Batch, split_batch
+from blackwell_ita.distributed import Placement, choose_strategy, placement_for
 from blackwell_ita.models import RewardModel
 from blackwell_ita.scoring import bradley_terry_rewards, pair_probabilities
 from blackwell_ita.training import (
@@ -24,8 +24,7 @@ from blackwell_ita.training import (
     load_training_state,
     optimizer_step,
     save_training_state,
-    state_directory,
-    training_placement,
+    training_state_directory,
 )
 
 COLUMNS = [
@@ -41,6 +40,20 @@ COLUMNS = [
     "state_load_seconds",
 ]
 PROMPT = "Should the voting age be lowered to sixteen?"
+
+
+def check_hardware() -> None:
+    """Print what this job step sees, and stop unless CUDA works."""
+    # Since Slurm 22.05 a job step only gets the job's CPUs if
+    # SRUN_CPUS_PER_TASK passes them on
+    print(f"{len(os.sched_getaffinity(0))} CPUs available")
+    print(f"torch {torch.__version__}, built for CUDA {torch.version.cuda}")
+    print(
+        f"cuda available: {torch.cuda.is_available()}, {torch.cuda.device_count()} GPUs"
+    )
+    # torch is the CUDA 12.6 build; a driver too old for it fails here, clearly
+    if not torch.cuda.is_available():
+        raise SystemExit("CUDA is unavailable: compare the driver with CUDA 12.6")
 
 
 def filler(max_tokens: int) -> str:
@@ -60,15 +73,9 @@ def synthetic_batch(size: int, max_tokens: int) -> Batch:
 
 def peak_gib(placement: Placement) -> list[float]:
     """This process's peak allocation on each GPU it uses, in GiB."""
-    if not torch.cuda.is_available():
-        return []
-    devices = (
-        range(torch.cuda.device_count())
-        if placement.strategy == "model_parallel"
-        else [placement.local_rank]
-    )
     return [
-        round(torch.cuda.max_memory_allocated(device) / 2**30, 1) for device in devices
+        round(torch.cuda.max_memory_allocated(device) / 2**30, 1)
+        for device in placement.cuda_devices
     ]
 
 
@@ -118,7 +125,7 @@ def smoke_train(
         for rank_peaks in placement.gather(peak_gib(placement))
         for peak in rank_peaks
     ]
-    state_path = state_directory(configuration, "smoke") / "state.pt"
+    state_path = training_state_directory(configuration, "smoke") / "state.pt"
     if placement.is_main:
         state_path.parent.mkdir(parents=True, exist_ok=True)
     placement.barrier()
@@ -154,7 +161,7 @@ def smoke_score(configuration: RewardModelConfiguration) -> dict:
     """Peak memory and seconds for one full-length scoring batch, in one process."""
     placement = Placement(
         choose_strategy(
-            configuration.sharding, 1, torch.cuda.device_count(), training=False
+            configuration.strategy, 1, torch.cuda.device_count(), training=False
         )
     )
     reset_peaks()
@@ -199,10 +206,7 @@ def smoke_test(
 ) -> list[dict] | None:
     """Train and score ``configuration`` briefly, appending a row per phase to
     ``output`` as tab-separated values. Returns the rows on rank 0."""
-    # From inside the job step, which since Slurm 22.05 only gets the job's
-    # CPUs if SRUN_CPUS_PER_TASK passes them on
-    print(f"{len(os.sched_getaffinity(0))} CPUs available")
-    placement = training_placement(configuration)
+    placement = placement_for(configuration.strategy, training=True)
     common = {
         "configuration": configuration.name,
         "strategy": placement.strategy,

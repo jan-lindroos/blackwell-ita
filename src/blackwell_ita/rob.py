@@ -11,6 +11,8 @@ import numpy as np
 from scipy.optimize import linprog
 from scipy.special import rel_entr
 
+from blackwell_ita.selection import check_preference_tensor, geometric_mean
+
 
 class RoBResult(NamedTuple):
     policy: np.ndarray
@@ -19,27 +21,14 @@ class RoBResult(NamedTuple):
     gap: float  # numerical global upper bound minus the attained objective
 
 
-def geometric_mean(values):
-    with np.errstate(divide="ignore"):
-        return np.exp(np.log(values).mean(axis=0))
-
-
 def preference_tensor(values):
     """Validate one local table and remove reciprocity roundoff."""
     p = np.asarray(values, dtype=float)
     if p.ndim == 2:
         p = p[None, :, :]
-    if (
-        p.ndim != 3
-        or 0 in p.shape
-        or p.shape[1] != p.shape[2]
-        or not np.isfinite(p).all()
-        or np.any((p < 0) | (p > 1))
-        or not np.allclose(p + p.swapaxes(1, 2), 1, rtol=0, atol=1e-7)
-    ):
-        raise ValueError(
-            "Expected reciprocal (group, candidate, opponent) probabilities"
-        )
+    check_preference_tensor(p)
+    if not np.allclose(p + p.swapaxes(1, 2), 1, rtol=0, atol=1e-7):
+        raise ValueError("Expected reciprocal probabilities")
     return (p + (1 - p.swapaxes(1, 2))) / 2
 
 

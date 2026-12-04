@@ -1,6 +1,7 @@
 #!/bin/bash
-# Runs one blackwell-ita stage. submit.sh sets the partition, GPUs, CPUs,
-# time and NPROC (processes) from `blackwell-ita jobs`; by hand:
+# Runs one blackwell-ita stage, or a smoke test. submit.sh sets the
+# partition, GPUs, CPUs, time and NPROC (processes) from `blackwell-ita jobs`;
+# by hand:
 #     sbatch --account="$SULIS_ACCOUNT" --partition=gpu --gres=gpu:ampere_a100:1 \
 #         --cpus-per-task=42 --time=24:00:00 --export=ALL,NPROC=1 \
 #         slurm/stage.sbatch score-proxy --run qwen --proxy llama3_1b_pairwise

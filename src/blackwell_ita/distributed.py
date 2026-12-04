@@ -1,9 +1,9 @@
 """Where a model runs. This is the one module that knows about ranks, devices
 and sharding: everything else asks a ``Placement``.
 
-A configuration names a training ``sharding``:
+A configuration names the ``strategy`` it trains with on a full node:
 
-- ``none``: one process on one GPU, or the CPU.
+- ``single_gpu``: one process on one GPU.
 - ``fsdp``: one process per GPU under torchrun, the model sharded with
   FSDP2's ``fully_shard``, so its fp32 weights, gradients and AdamW moments
   are split across the GPUs. Each decoder layer is gathered in bf16 only
@@ -14,7 +14,8 @@ A configuration names a training ``sharding``:
   frozen model with small LoRA adapters.
 
 Inference always runs in one process: an ``fsdp`` model scores on one GPU in
-bf16, a ``model_parallel`` one keeps its layer split.
+bf16, a ``model_parallel`` one keeps its layer split. With less hardware a
+``Placement`` falls back to a simpler strategy, down to ``cpu``.
 """
 
 import os
@@ -32,52 +33,34 @@ from torch.distributed.checkpoint.state_dict import (
 )
 from torch.distributed.tensor import DTensor
 
-SHARDINGS = ("none", "fsdp", "model_parallel")
+STRATEGIES = ("single_gpu", "fsdp", "model_parallel")
 # Rank 0 alone saves and loads the whole training state, ~64 GB for a 4B
 # model, while the other ranks wait in a collective; the default is 10 minutes
 COLLECTIVE_TIMEOUT = timedelta(hours=2)
 
 
 def choose_strategy(
-    sharding: str, world_size: int, cuda_device_count: int, training: bool
+    configured: str, world_size: int, cuda_device_count: int, training: bool
 ) -> str:
-    """``cpu``, ``single_gpu``, ``fsdp`` or ``model_parallel``.
+    """The strategy this process runs ``configured`` with: it or a simpler one.
 
     Several processes are only for training an ``fsdp`` configuration. One
     process falls back to the simplest strategy the hardware allows, so the
     same configuration runs on a laptop CPU, one large GPU or a Sulis node.
     """
-    if sharding not in SHARDINGS:
-        raise ValueError(f"unknown sharding {sharding!r}, expected one of {SHARDINGS}")
     if world_size > 1:
-        if not (training and sharding == "fsdp"):
+        if not (training and configured == "fsdp"):
             raise ValueError(
                 f"{world_size} processes need fsdp training, but this is"
-                f" {'training' if training else 'inference'} with sharding"
-                f" {sharding!r}: launch it as one process"
+                f" {'training' if training else 'inference'} with strategy"
+                f" {configured!r}: launch it as one process"
             )
         return "fsdp"
     if cuda_device_count == 0:
         return "cpu"
-    if sharding == "model_parallel" and cuda_device_count > 1:
+    if configured == "model_parallel" and cuda_device_count > 1:
         return "model_parallel"
     return "single_gpu"
-
-
-def full_state_options(
-    full_state_dict: bool = True,
-    cpu_offload: bool = True,
-    strict: bool = True,
-    broadcast_from_rank0: bool = False,
-) -> StateDictOptions:
-    """By default whole, unsharded trainable tensors on rank 0's CPU only."""
-    return StateDictOptions(
-        full_state_dict=full_state_dict,
-        cpu_offload=cpu_offload,
-        ignore_frozen_params=True,
-        strict=strict,
-        broadcast_from_rank0=broadcast_from_rank0,
-    )
 
 
 @dataclass(frozen=True)
@@ -161,7 +144,11 @@ class Placement:
         Keyed by parameter name, so they load at any world size. Other ranks
         get empty dicts. Collective: every rank must call it.
         """
-        model_state = get_model_state_dict(model, options=full_state_options())
+        # Whole, unsharded trainable tensors, on rank 0's CPU only
+        options = StateDictOptions(
+            full_state_dict=True, cpu_offload=True, ignore_frozen_params=True
+        )
+        model_state = get_model_state_dict(model, options=options)
         if self.device == "cpu":
             # The CPU "offload" of a CPU tensor is the live parameter itself
             model_state = {
@@ -171,9 +158,7 @@ class Placement:
         optimizer_state = (
             {}
             if optimizer is None
-            else get_optimizer_state_dict(
-                model, optimizer, options=full_state_options()
-            )
+            else get_optimizer_state_dict(model, optimizer, options=options)
         )
         return model_state, optimizer_state  # pyright: ignore[reportReturnType]
 
@@ -190,9 +175,9 @@ class Placement:
         process the state is loaded as a plain state dict, which also suits a
         model-parallel model whose parameters sit on several GPUs.
         """
-        options = full_state_options(
+        options = StateDictOptions(
             full_state_dict=self.is_distributed,
-            cpu_offload=False,
+            ignore_frozen_params=True,
             strict=False,
             broadcast_from_rank0=self.is_distributed,
         )
@@ -279,10 +264,10 @@ def is_main_process() -> bool:
     return int(os.environ.get("RANK", "0")) == 0
 
 
-def placement_for(sharding: str, training: bool) -> Placement:
+def placement_for(configured: str, training: bool) -> Placement:
     """The placement for this process, joining the process group under torchrun."""
     strategy = choose_strategy(
-        sharding, world_size(), torch.cuda.device_count(), training
+        configured, world_size(), torch.cuda.device_count(), training
     )
     if strategy != "fsdp":
         return Placement(strategy)

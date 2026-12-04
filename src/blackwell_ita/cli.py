@@ -11,14 +11,13 @@ Every stage skips work whose output is already on the hub, so a stopped
 stage resumes when rerun.
 
 On a cluster without internet on its compute nodes (see the README's Sulis
-section): `prefetch` caches what the jobs read, `jobs` lists the Slurm jobs,
-`smoke` checks that a model fits, and `push` uploads what the jobs wrote.
+section): `sync` uploads what the jobs wrote and caches what they read,
+`jobs` lists the Slurm jobs, and `smoke` checks that a model fits.
 """
 
 import argparse
 import csv
 import sys
-from contextlib import ExitStack
 from pathlib import Path
 
 import numpy as np
@@ -34,9 +33,7 @@ def add_run_argument(parser: argparse.ArgumentParser) -> None:
 
 
 def add_proxy_argument(parser: argparse.ArgumentParser) -> None:
-    proxy_names = sorted(
-        {configuration.name for run in RUNS.values() for configuration in run.proxies}
-    )
+    proxy_names = sorted(name for run in RUNS.values() for name in run.proxies)
     parser.add_argument(
         "--proxy", required=True, choices=proxy_names, help="One of the run's proxies"
     )
@@ -112,13 +109,9 @@ def build_parser() -> argparse.ArgumentParser:
         help="The test split during development, the paper split once the analysis is frozen",
     )
     subcommands.add_parser(
-        "prefetch",
-        help="Cache every run's models and hub files for offline jobs (login node)",
-    )
-    subcommands.add_parser(
-        "push",
-        help="Upload the local hub ($BLACKWELL_ITA_LOCAL_HUB), prefetch, then"
-        " empty the local hub of what was uploaded (login node)",
+        "sync",
+        help="Upload the local hub ($BLACKWELL_ITA_LOCAL_HUB), if set, then cache"
+        " every run's models and hub files for offline jobs (login node)",
     )
     jobs = subcommands.add_parser(
         "jobs", help="The Slurm jobs for a run's stages, or the smoke jobs, one a line"
@@ -202,58 +195,37 @@ def add_rob_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--question", help="Limit the sweep to one NPZ key")
 
 
+def load_npz(path: Path) -> dict[str, np.ndarray]:
+    """An npz's arrays by key, less the provenance a score file records."""
+    with np.load(path, allow_pickle=False) as arrays:
+        return {key: arrays[key] for key in arrays.files if key != hub.PROVENANCE_KEY}
+
+
 def run_rob(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
-    """Write the RoB sweep over local NPZs as CSV to stdout."""
-    coefficients = args.beta if args.beta is not None else (args.b or rob.B_GRID)
-    grid = np.asarray([*args.alpha, *coefficients], dtype=float)
-    if not np.isfinite(grid).all() or np.any(grid < 0):
-        parser.error("Alpha and KL grid values must be finite and nonnegative")
-    if args.seed < 0 or args.repeats < 1 or min(args.sizes) < 1:
-        parser.error(
-            "Pool sizes and repeats must be positive and the seed must be nonnegative"
-        )
-    if not args.proxy.is_file():
-        parser.error(f"Proxy NPZ not found at {args.proxy}")
-    if not args.gold.is_file():
-        parser.error(f"Gold NPZ not found at {args.gold}")
-    writer = csv.writer(sys.stdout, lineterminator="\n")
-    with ExitStack() as files:
-        proxy_file = files.enter_context(np.load(args.proxy, allow_pickle=False))
-        # The scores' provenance is not a question
-        proxy = {
-            key: proxy_file[key]
-            for key in proxy_file.files
-            if key != hub.PROVENANCE_KEY
-        }
-        gold = files.enter_context(np.load(args.gold, allow_pickle=False))
-        budgets = (
-            files.enter_context(np.load(args.epsilon_file, allow_pickle=False))
-            if args.epsilon_file
-            else args.epsilon
-        )
-        if not proxy or (args.question is not None and args.question not in proxy):
-            parser.error("No matching question in the proxy NPZ")
+    """Write the RoB sweep over local NPZs as CSV to stdout.
+
+    ``RoB`` and ``sweep_rows`` validate the budgets, grids and tensors.
+    """
+    try:
+        proxy = load_npz(args.proxy)
         questions = [args.question] if args.question is not None else list(proxy)
-        missing = sorted(set(questions).difference(gold.files))
-        if missing:
-            parser.error(f"Gold NPZ lacks a matching tensor for {missing[0]!r}")
-        writer.writerow(rob.SWEEP_COLUMNS)
         rows = rob.sweep_rows(
             proxy,
-            gold,
+            load_npz(args.gold),
             questions,
-            budgets,
+            load_npz(args.epsilon_file) if args.epsilon_file else args.epsilon,
             args.alpha,
-            coefficients,
+            args.beta if args.beta is not None else (args.b or rob.B_GRID),
             normalise_kl=args.beta is None,
             sizes=args.sizes,
             repeats=args.repeats,
             seed=args.seed,
         )
-        try:
-            writer.writerows(rows)
-        except ValueError as error:
-            parser.error(str(error))
+        writer = csv.writer(sys.stdout, lineterminator="\n")
+        writer.writerow(rob.SWEEP_COLUMNS)
+        writer.writerows(rows)
+    except (OSError, KeyError, ValueError) as error:
+        parser.error(str(error))
 
 
 METRIC_COLUMNS = ["split", "loss", "decisive_accuracy", "decisive_count"]
@@ -289,26 +261,23 @@ def run_command(
                 + f"\n{len(data['candidates'])} candidates,"
                 f" {len(data['winners'])} winners"
             )
-        case "prefetch":
-            pipeline.prefetch_runs()
-            return "cached every run's models and hub files"
-        case "push":
-            pushed = hub.push_local_hub(pipeline.prefetch_runs)
-            return "\n".join(f"pushed {name}" for name in pushed)
+        case "sync":
+            pushed = hub.sync_local_hub(pipeline.prefetch_runs)
+            return "\n".join([*(f"pushed {name}" for name in pushed), "cached"])
         case "jobs":
             jobs = smoke_jobs() if args.smoke else stage_jobs(RUNS[args.run])
             return "\n".join(job.line() for job in jobs)
         case "smoke":
-            from blackwell_ita.smoke import smoke_test
+            from blackwell_ita.smoke import check_hardware, smoke_test
 
+            check_hardware()
             rows = smoke_test(
                 CONFIGURATIONS[args.configuration], args.steps, args.output
             )
             return None if rows is None else "\n".join(str(row) for row in rows)
     run = RUNS[args.run]
-    proxy_names = [configuration.name for configuration in run.proxies]
-    if getattr(args, "proxy", None) not in [None, *proxy_names]:
-        parser.error(f"run {run.name} has the proxies {', '.join(proxy_names)}")
+    if getattr(args, "proxy", None) not in [None, *run.proxies]:
+        parser.error(f"run {run.name} has the proxies {', '.join(run.proxies)}")
     match args.command:
         case "train-gold":
             return pipeline.train_gold(run)[METRIC_COLUMNS].to_string(index=False)

@@ -1,32 +1,12 @@
 """The experiment runs: which gold model stands in for the participants and
-which proxies select, with where each run keeps its files on the hub.
+which proxies select, with where each run keeps its files on the hub, and
+the Slurm jobs that run them.
 
 Every run shares the human data under ``habermas.DATA_PREFIX``. Its gold
-checkpoint, its score files and its result tables live under ``gold_prefix``
-(in the model and dataset repositories respectively), its proxy checkpoints
-under ``selector_prefix``.
-
-Memory on a Sulis A100 node, 3 GPUs of 40 GB, at 2048 tokens:
-
-- Gemma 4 31B gold, LoRA: its ~62 GB of frozen bf16 weights fit no one GPU,
-  so ``model_parallel`` splits the layers over all three, ~21 GB each. The
-  LoRA adapters, their gradients and AdamW moments (fp32, 16 bytes a
-  parameter) come to ~2 GB; with gradient checkpointing and one sequence a
-  micro-batch the activations are a few GB. Eight micro-batches make the
-  batch of 8. Simpler than sharding a frozen base with FSDP, at the cost
-  of one GPU computing at a time. Scoring keeps the split, 8 sequences a
-  batch. 4-bit QLoRA stays in reserve should the smoke job show otherwise.
-- Qwen3-4B, fully fine-tuned: fp32 weights, gradients and two AdamW moments
-  are 16 bytes x 4.0B = 64 GB, so ``fsdp`` shards them over three GPUs,
-  ~21 GB each, and each layer is gathered in bf16 only while it computes.
-  With checkpointing two sequences a micro-batch add a few GB, and AdamW's
-  temporaries up to ~5 GB more: under ~32 GB. Two micro-batches on each of
-  three GPUs make the batch of 12. Scoring runs on one GPU in bf16, ~8 GB.
-- Llama-3.2-1B, fully fine-tuned: 16 bytes x 1.24B = 20 GB on one GPU, plus
-  activations and AdamW temporaries, under ~28 GB. Three micro-batches of
-  four make the batch of 12.
-
-``blackwell-ita smoke`` measures each of these on the cluster.
+checkpoint (in the model repository), its score files and its result tables
+(in the dataset repository) live under ``artifacts_prefix``, its proxy
+checkpoints under ``proxy_prefix``. The README's Sulis section explains each
+model's placement and memory on a node of three 40 GB A100s.
 """
 
 from dataclasses import dataclass
@@ -40,45 +20,35 @@ class ExperimentRun:
 
     name: str
     gold: RewardModelConfiguration
-    proxies: tuple[RewardModelConfiguration, ...]
-    gold_prefix: str
-    selector_prefix: str
+    proxies: dict[str, RewardModelConfiguration]
+    artifacts_prefix: str
+    proxy_prefix: str
     # The proxy that selects in the pool-size and targeting grids
     main_proxy: str
 
-    def proxy(self, name: str) -> RewardModelConfiguration:
-        """The proxy configuration called ``name``."""
-        for configuration in self.proxies:
-            if configuration.name == name:
-                return configuration
-        known_names = ", ".join(configuration.name for configuration in self.proxies)
-        raise KeyError(f"run {self.name} has no proxy {name!r}, only {known_names}")
-
 
 # A fully fine-tuned 4B model sharded over a node's three GPUs
-FOUR_BILLION_PLACEMENT = {"sharding": "fsdp", "gpu_count": 3, "micro_batch_size": 2}
+FOUR_BILLION_PLACEMENT = {"strategy": "fsdp", "gpu_count": 3, "micro_batch_size": 2}
 # A fully fine-tuned 1B model on one GPU
-ONE_BILLION_PLACEMENT = {"sharding": "none", "gpu_count": 1, "micro_batch_size": 4}
+ONE_BILLION_PLACEMENT = {"strategy": "single_gpu", "micro_batch_size": 4}
 
 
 def full_fine_tune_proxies(
     name_stem: str, encoder_name: str, learning_rate: float, placement: dict
-) -> tuple[RewardModelConfiguration, ...]:
+) -> dict[str, RewardModelConfiguration]:
     """A Bradley-Terry and a pairwise proxy, each fully fine-tuned for one epoch."""
-    return tuple(
-        RewardModelConfiguration(
+    return {
+        f"{name_stem}_{model_type}": RewardModelConfiguration(
             name=f"{name_stem}_{model_type}",
             model_type=model_type,
             encoder_name=encoder_name,
             lora_rank=None,
             learning_rate=learning_rate,
-            evaluation_interval_steps=1000,
-            max_tokens=2048,
             max_epochs=1,
             **placement,
         )
         for model_type in ["bradley_terry", "pairwise"]
-    )
+    }
 
 
 # The original setup. Its prefixes predate named runs and are kept so its
@@ -91,15 +61,13 @@ GEMMA_RUN = ExperimentRun(
         encoder_name="google/gemma-4-31B-it",
         lora_rank=16,
         learning_rate=1e-4,
-        evaluation_interval_steps=1000,
-        max_tokens=2048,
         batch_size=8,
-        sharding="model_parallel",
+        strategy="model_parallel",
         gpu_count=3,
         micro_batch_size=1,
         scoring_batch_size=8,
         # LoRA state is ~2 GB and a step takes seconds, so save it often
-        checkpoint_interval_steps=100,
+        state_save_interval_steps=100,
     ),
     proxies=full_fine_tune_proxies(
         "qwen3_4b",
@@ -107,8 +75,8 @@ GEMMA_RUN = ExperimentRun(
         learning_rate=5e-6,
         placement=FOUR_BILLION_PLACEMENT,
     ),
-    gold_prefix="habermas-gold",
-    selector_prefix="habermas-selector",
+    artifacts_prefix="habermas-gold",
+    proxy_prefix="habermas-selector",
     main_proxy="qwen3_4b_bradley_terry",
 )
 # A smaller gold, fully fine-tuned like the first run's proxies, selected
@@ -121,8 +89,6 @@ QWEN_RUN = ExperimentRun(
         encoder_name="Qwen/Qwen3-4B-Instruct-2507",
         lora_rank=None,
         learning_rate=5e-6,
-        evaluation_interval_steps=1000,
-        max_tokens=2048,
         max_epochs=1,
         **FOUR_BILLION_PLACEMENT,
     ),
@@ -132,8 +98,8 @@ QWEN_RUN = ExperimentRun(
         learning_rate=1e-5,
         placement=ONE_BILLION_PLACEMENT,
     ),
-    gold_prefix="habermas-qwen-gold",
-    selector_prefix="habermas-qwen-selector",
+    artifacts_prefix="habermas-qwen-gold",
+    proxy_prefix="habermas-qwen-selector",
     main_proxy="llama3_1b_bradley_terry",
 )
 RUNS = {run.name: run for run in [GEMMA_RUN, QWEN_RUN]}
@@ -141,7 +107,7 @@ RUNS = {run.name: run for run in [GEMMA_RUN, QWEN_RUN]}
 CONFIGURATIONS = {
     configuration.name: configuration
     for run in RUNS.values()
-    for configuration in [run.gold, *run.proxies]
+    for configuration in [run.gold, *run.proxies.values()]
 }
 # Wall-clock limits. The gpu partition allows 48 hours, gpu-devel one
 TRAIN_HOURS = 48
@@ -181,76 +147,85 @@ class StageJob:
         )
 
 
-def scoring_gpus(configuration: RewardModelConfiguration) -> int:
-    """Only a model-parallel model needs more than one GPU to score."""
-    return configuration.gpu_count if configuration.sharding == "model_parallel" else 1
+def gpu_job(
+    name: str,
+    configuration: RewardModelConfiguration,
+    training: bool,
+    after: tuple[str, ...],
+    *arguments: str,
+) -> StageJob:
+    """A job training on the GPUs and processes ``configuration`` asks for, or
+    scoring with it in one process. Only a model-parallel model needs more
+    than one GPU to score."""
+    multiple_gpus = training or configuration.strategy == "model_parallel"
+    return StageJob(
+        name=name,
+        kind="gpu",
+        gpus=configuration.gpu_count if multiple_gpus else 1,
+        processes=configuration.processes if training else 1,
+        hours=TRAIN_HOURS if training else SCORE_HOURS,
+        after=after,
+        arguments=arguments,
+    )
 
 
 def stage_jobs(run: ExperimentRun) -> list[StageJob]:
     """The run's stages after ``data``, in an order that satisfies ``after``."""
     run_argument = ("--run", run.name)
+    gold_splits = ("--split", "test", "validation", "train")
     jobs = [
-        StageJob(
-            "train-gold",
-            "gpu",
-            run.gold.gpu_count,
-            run.gold.processes,
-            TRAIN_HOURS,
-            (),
-            ("train-gold", *run_argument),
-        ),
+        gpu_job("train-gold", run.gold, True, (), "train-gold", *run_argument),
         # The proxies train on the gold's train and validation scores; only
         # the results need the paper split's, so it scores alongside them
-        StageJob(
+        gpu_job(
             "score-gold",
-            "gpu",
-            scoring_gpus(run.gold),
-            1,
-            SCORE_HOURS,
+            run.gold,
+            False,
             ("train-gold",),
-            ("score-gold", *run_argument, "--split", "test", "validation", "train"),
+            "score-gold",
+            *run_argument,
+            *gold_splits,
         ),
-        StageJob(
+        gpu_job(
             "score-gold-paper",
-            "gpu",
-            scoring_gpus(run.gold),
-            1,
-            SCORE_HOURS,
+            run.gold,
+            False,
             ("train-gold",),
-            ("score-gold", *run_argument, "--split", "paper"),
+            "score-gold",
+            *run_argument,
+            "--split",
+            "paper",
         ),
     ]
-    for proxy in run.proxies:
-        proxy_arguments = (*run_argument, "--proxy", proxy.name)
+    for name, proxy in run.proxies.items():
+        proxy_arguments = (*run_argument, "--proxy", name)
         jobs += [
-            StageJob(
-                f"train-{proxy.name}",
-                "gpu",
-                proxy.gpu_count,
-                proxy.processes,
-                TRAIN_HOURS,
+            gpu_job(
+                f"train-{name}",
+                proxy,
+                True,
                 ("score-gold",),
-                ("train-proxy", *proxy_arguments),
+                "train-proxy",
+                *proxy_arguments,
             ),
-            StageJob(
-                f"score-{proxy.name}",
-                "gpu",
-                scoring_gpus(proxy),
-                1,
-                SCORE_HOURS,
-                (f"train-{proxy.name}",),
-                ("score-proxy", *proxy_arguments),
+            gpu_job(
+                f"score-{name}",
+                proxy,
+                False,
+                (f"train-{name}",),
+                "score-proxy",
+                *proxy_arguments,
             ),
         ]
     jobs.append(
         StageJob(
-            "results",
-            "cpu",
-            0,
-            1,
-            RESULTS_HOURS,
-            ("score-gold-paper", *(f"score-{proxy.name}" for proxy in run.proxies)),
-            ("results", *run_argument),
+            name="results",
+            kind="cpu",
+            gpus=0,
+            processes=1,
+            hours=RESULTS_HOURS,
+            after=("score-gold-paper", *(f"score-{name}" for name in run.proxies)),
+            arguments=("results", *run_argument),
         )
     )
     return jobs
@@ -260,13 +235,13 @@ def smoke_jobs() -> list[StageJob]:
     """One smoke job per configuration of every run, each on its own GPUs."""
     return [
         StageJob(
-            f"smoke-{configuration.name}",
-            "smoke",
-            configuration.gpu_count,
-            configuration.processes,
-            SMOKE_HOURS,
-            (),
-            ("smoke", configuration.name),
+            name=f"smoke-{configuration.name}",
+            kind="smoke",
+            gpus=configuration.gpu_count,
+            processes=configuration.processes,
+            hours=SMOKE_HOURS,
+            after=(),
+            arguments=("smoke", configuration.name),
         )
         for configuration in CONFIGURATIONS.values()
     ]

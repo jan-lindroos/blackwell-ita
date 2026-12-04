@@ -1,3 +1,5 @@
+"""Preference pairs as datasets, and the batches that train and evaluate on them."""
+
 from collections.abc import Iterator
 from typing import TypedDict
 
@@ -5,32 +7,6 @@ import numpy as np
 import pandas as pd
 import torch
 from torch.utils.data import DataLoader, Dataset, default_collate
-
-SPLIT_FRACTIONS = {"train": 0.7, "validation": 0.15, "test": 0.15}
-
-
-def assign_prompt_splits(
-    pairs: pd.DataFrame, group_column: str = "prompt", seed: int = 1810
-) -> pd.DataFrame:
-    """Label every pair train, validation or test by ``group_column``, 70/15/15."""
-    # Several pairs share a prompt, so a row-level split would leak
-    shuffled_prompts = (
-        pairs[group_column]
-        .drop_duplicates()
-        .sample(frac=1.0, random_state=seed)
-        .tolist()
-    )
-    train_count = round(len(shuffled_prompts) * SPLIT_FRACTIONS["train"])
-    validation_count = round(len(shuffled_prompts) * SPLIT_FRACTIONS["validation"])
-    split_by_prompt = {
-        prompt: "train"
-        if position < train_count
-        else "validation"
-        if position < train_count + validation_count
-        else "test"
-        for position, prompt in enumerate(shuffled_prompts)
-    }
-    return pairs.assign(split=pairs[group_column].map(split_by_prompt))  # pyright: ignore[reportArgumentType]
 
 
 class Example(TypedDict):
@@ -206,12 +182,12 @@ def evaluation_loader(
 
 def split_datasets(pairs: pd.DataFrame) -> dict[str, PreferencePairDataset]:
     """One dataset per split, only train order-swap augmented."""
-    split_names = set(pairs["split"])
-    assert split_names == set(SPLIT_FRACTIONS), split_names
+    split_names = {"train", "validation", "test"}
+    assert set(pairs["split"]) == split_names, set(pairs["split"])
     return {
         split_name: PreferencePairDataset(
             pairs[pairs["split"] == split_name],  # pyright: ignore[reportArgumentType]
             augment_presentation_order=split_name == "train",
         )
-        for split_name in SPLIT_FRACTIONS
+        for split_name in split_names
     }
