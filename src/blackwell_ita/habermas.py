@@ -454,6 +454,7 @@ def participant_preference_tensor(
     statements: list[str],
     device: str,
     scored_pairs: list[list[tuple[int, int]]] | None = None,
+    batch_size: int = 64,
 ) -> np.ndarray:
     """Predicted preferences, shape (participant, statement, statement).
 
@@ -466,6 +467,7 @@ def participant_preference_tensor(
                 habermas_prompt(question, opinion),
                 statements,
                 device,
+                batch_size,
                 scored_pairs=None if scored_pairs is None else scored_pairs[position],
             )
             for position, opinion in enumerate(opinions)
@@ -480,12 +482,18 @@ def participant_winner_rates(
     statements: list[str],
     winner: str,
     device: str,
+    batch_size: int = 64,
 ) -> np.ndarray:
     """Each statement's predicted win rate against the winner, shape (participant, statement)."""
     return np.stack(
         [
             win_rates_against(
-                model, habermas_prompt(question, opinion), statements, winner, device
+                model,
+                habermas_prompt(question, opinion),
+                statements,
+                winner,
+                device,
+                batch_size,
             )
             for opinion in opinions
         ]

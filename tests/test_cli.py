@@ -46,7 +46,7 @@ def test_a_proxy_from_another_run_is_a_usage_error(monkeypatch):
 def test_stages_get_the_run_and_splits(monkeypatch, capsys):
     calls = []
 
-    def score_gold(run, splits, device):
+    def score_gold(run, splits):
         calls.append((run.name, splits))
         return pd.Series({"gold_paper.npz": 3})
 
@@ -57,7 +57,7 @@ def test_stages_get_the_run_and_splits(monkeypatch, capsys):
 
 
 def test_a_missing_input_exits_with_its_message(monkeypatch, capsys):
-    def train_gold(run, device):
+    def train_gold(run):
         raise pipeline.MissingInputError("run `blackwell-ita data` first")
 
     monkeypatch.setattr(pipeline, "train_gold", train_gold)
@@ -101,3 +101,16 @@ def test_rob_rejects_a_missing_npz(tmp_path):
     with pytest.raises(SystemExit) as exit_info:
         cli.main(["rob", str(tmp_path / "proxy.npz"), "--gold", "gold.npz"])
     assert exit_info.value.code == 2
+
+
+def test_jobs_lists_one_line_per_stage(capsys):
+    cli.main(["jobs", "--run", "gemma"])
+    lines = capsys.readouterr().out.splitlines()
+    assert lines[0] == "train-gold - gpu 3 1 48:00:00 train-gold --run gemma"
+    assert lines[-1].startswith("results score-qwen3_4b_bradley_terry,")
+
+
+def test_only_rank_zero_prints(monkeypatch, capsys):
+    monkeypatch.setenv("RANK", "1")
+    cli.main(["jobs", "--smoke"])
+    assert capsys.readouterr().out == ""

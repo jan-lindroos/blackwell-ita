@@ -1,13 +1,56 @@
+"""Every artifact's home is the Hugging Face hub.
+
+Where compute nodes have no internet, as assumed on Sulis, set
+``$BLACKWELL_ITA_LOCAL_HUB`` to a directory and ``HF_HUB_OFFLINE=1``. Uploads
+then land in that directory, laid out as ``<repository>/<prefix>/<file>``,
+and reads look there first, then in the Hugging Face cache that ``prefetch``
+filled. ``push``, run where there is internet, uploads the directory.
+"""
+
+import os
+import shutil
 import tempfile
 from collections.abc import Callable
 from pathlib import Path
 
 import pandas as pd
-from huggingface_hub import HfApi, file_exists, hf_hub_download
+from huggingface_hub import (
+    HfApi,
+    constants,
+    file_exists,
+    hf_hub_download,
+    snapshot_download,
+    try_to_load_from_cache,
+)
 
 ARTIFACTS_REPOSITORY = "blackwell-ita/artifacts"
 REWARD_MODELS_REPOSITORY = "blackwell-ita/reward-models"
 DATASET_REPOSITORIES = {ARTIFACTS_REPOSITORY}
+LOCAL_HUB_VARIABLE = "BLACKWELL_ITA_LOCAL_HUB"
+# Resumable training state stays out of prefetches
+TRAINING_STATE_PATTERNS = ["*_training_state.pt", "*_resume_state.pt"]
+# Model files a reward model never loads; Llama ships a second copy in original/
+UNUSED_MODEL_FILES = [
+    "*.bin",
+    "*.pth",
+    "*.gguf",
+    "*.onnx",
+    "*.h5",
+    "*.msgpack",
+    "original/*",
+]
+
+
+def local_hub() -> Path | None:
+    """The local stand-in for the hub, when ``$BLACKWELL_ITA_LOCAL_HUB`` is set."""
+    directory = os.environ.get(LOCAL_HUB_VARIABLE)
+    return Path(directory) if directory else None
+
+
+def local_hub_path(repository_id: str, filename: str, prefix: str) -> Path | None:
+    """Where ``filename`` sits in the local hub, if there is one."""
+    directory = local_hub()
+    return None if directory is None else directory / repository_id / prefix / filename
 
 
 def repository_type(repository_id: str) -> str:
@@ -16,7 +59,22 @@ def repository_type(repository_id: str) -> str:
 
 
 def hub_file_exists(repository_id: str, filename: str, prefix: str) -> bool:
-    """Whether ``filename`` exists under ``prefix``."""
+    """Whether ``filename`` exists under ``prefix``, locally or on the hub.
+
+    Offline, the hub's copy counts only if it is in the cache.
+    """
+    local_path = local_hub_path(repository_id, filename, prefix)
+    if local_path is not None and local_path.exists():
+        return True
+    if constants.HF_HUB_OFFLINE:
+        return isinstance(
+            try_to_load_from_cache(
+                repository_id,
+                f"{prefix}/{filename}",
+                repo_type=repository_type(repository_id),
+            ),
+            str,
+        )
     return file_exists(
         repository_id,
         f"{prefix}/{filename}",
@@ -25,7 +83,10 @@ def hub_file_exists(repository_id: str, filename: str, prefix: str) -> bool:
 
 
 def download_hub_file(repository_id: str, filename: str, prefix: str) -> Path:
-    """Download ``filename`` from under ``prefix``, returning its cache path."""
+    """Download ``filename`` from under ``prefix``, returning its local path."""
+    local_path = local_hub_path(repository_id, filename, prefix)
+    if local_path is not None and local_path.exists():
+        return local_path
     return Path(
         hf_hub_download(
             repository_id,
@@ -36,7 +97,17 @@ def download_hub_file(repository_id: str, filename: str, prefix: str) -> Path:
 
 
 def upload_hub_file(repository_id: str, local_path: Path, prefix: str) -> None:
-    """Upload ``local_path`` under ``prefix``, keeping its filename."""
+    """Upload ``local_path`` under ``prefix``, keeping its filename.
+
+    With a local hub the file is copied there instead, atomically.
+    """
+    target_path = local_hub_path(repository_id, local_path.name, prefix)
+    if target_path is not None:
+        target_path.parent.mkdir(parents=True, exist_ok=True)
+        partial_path = target_path.with_name(target_path.name + ".partial")
+        shutil.copyfile(local_path, partial_path)
+        os.replace(partial_path, target_path)
+        return
     hub_api = HfApi()
     hub_api.create_repo(
         repository_id, repo_type=repository_type(repository_id), exist_ok=True
@@ -71,3 +142,44 @@ def ensure_hub_dataframe(
     if not hub_file_exists(repository_id, filename, prefix):
         upload_dataframe(repository_id, filename, build(), prefix)
     return read_hub_dataframe(repository_id, filename, prefix)
+
+
+def push_local_hub() -> list[str]:
+    """Upload everything in the local hub, one commit per repository.
+
+    Returns the repositories pushed. Unchanged files cost nothing, so this
+    is safe to repeat; the local copies stay, as reads still prefer them.
+    """
+    directory = local_hub()
+    if directory is None:
+        raise RuntimeError(f"${LOCAL_HUB_VARIABLE} is not set")
+    pushed = []
+    for repository_id in [ARTIFACTS_REPOSITORY, REWARD_MODELS_REPOSITORY]:
+        repository_directory = directory / repository_id
+        if not repository_directory.is_dir():
+            continue
+        HfApi().upload_folder(
+            folder_path=repository_directory,
+            repo_id=repository_id,
+            repo_type=repository_type(repository_id),
+            ignore_patterns=["*.partial"],
+            commit_message="Push results computed offline",
+        )
+        pushed.append(repository_id)
+    return pushed
+
+
+def prefetch(encoder_names: list[str], prefixes: dict[str, list[str]]) -> None:
+    """Fill the cache with model weights and hub files for offline jobs.
+
+    ``prefixes`` maps each repository to the prefixes to fetch whole.
+    """
+    for encoder_name in encoder_names:
+        snapshot_download(encoder_name, ignore_patterns=UNUSED_MODEL_FILES)
+    for repository_id, repository_prefixes in prefixes.items():
+        snapshot_download(
+            repository_id,
+            repo_type=repository_type(repository_id),
+            allow_patterns=[f"{prefix}/*" for prefix in repository_prefixes],
+            ignore_patterns=TRAINING_STATE_PATTERNS,
+        )

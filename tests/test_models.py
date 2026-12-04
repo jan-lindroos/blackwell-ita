@@ -3,6 +3,7 @@ import torch
 from transformers import Qwen3Config, Qwen3Model
 
 from blackwell_ita import models
+from blackwell_ita.distributed import Placement
 from blackwell_ita.models import (
     BradleyTerryRewardModel,
     PairwisePreferenceModel,
@@ -83,7 +84,7 @@ def tiny_backbone(monkeypatch):
     monkeypatch.setattr(
         models.AutoModel,
         "from_pretrained",
-        lambda encoder_name, dtype: tiny_qwen3(encoder_name, dtype),
+        lambda encoder_name, dtype, device_map: tiny_qwen3(encoder_name, dtype),
     )
 
 
@@ -206,7 +207,7 @@ def test_save_and_load_round_trip(tmp_path, lora_rank):
             parameter.add_(0.5)
     checkpoint_path = tmp_path / "model.pt"
     save_reward_model(model, checkpoint_path)
-    loaded_model = load_reward_model(checkpoint_path, "cpu")
+    loaded_model = load_reward_model(checkpoint_path, Placement("cpu"))
     assert isinstance(loaded_model, PairwisePreferenceModel)
     assert loaded_model.lora_rank == lora_rank
     for name, tensor in trainable_state_dict(loaded_model).items():

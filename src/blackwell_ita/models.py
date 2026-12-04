@@ -5,6 +5,7 @@ from peft import LoraConfig, get_peft_model
 from transformers import AutoModel, AutoTokenizer, PreTrainedTokenizerBase
 
 from blackwell_ita.data import Batch
+from blackwell_ita.distributed import Placement
 
 LORA_TARGET_MODULES = [
     "q_proj",
@@ -76,6 +77,9 @@ class ScalarHeadEncoder(torch.nn.Module):
     Without ``lora_rank`` every parameter trains and stays fp32 (AdamW at lr
     around 1e-5 underflows pure bf16 weights). With it the backbone is frozen
     in bf16 and only the fp32 LoRA adapters and the head train.
+
+    A ``device_map`` loads the decoder straight onto the GPUs, its layers
+    split across them; the head then sits with the last layer.
     """
 
     def __init__(
@@ -83,12 +87,14 @@ class ScalarHeadEncoder(torch.nn.Module):
         encoder_name: str,
         lora_rank: int | None,
         gradient_checkpointing: bool,
+        device_map: str | None = None,
     ) -> None:
         """Load the decoder, optionally wrap it in LoRA, attach a fresh head."""
         super().__init__()
         pretrained_model = AutoModel.from_pretrained(
             encoder_name,
             dtype=torch.float32 if lora_rank is None else torch.bfloat16,
+            device_map=device_map,
         )
         # Multimodal checkpoints (Gemma 4) nest the text decoder; the vision
         # and audio embedders are never used
@@ -108,16 +114,25 @@ class ScalarHeadEncoder(torch.nn.Module):
                 ),
             )
         self.head = torch.nn.Linear(self.encoder.config.hidden_size, 1)
+        if device_map is not None:
+            # The final norm is the decoder's last parameter
+            self.head.to(list(self.encoder.parameters())[-1].device)
 
     def forward(self, tokenized: dict[str, torch.Tensor]) -> torch.Tensor:
-        """Score tokenized inputs from the last non-padding token's hidden state."""
+        """Score tokenized inputs from the last non-padding token's hidden state.
+
+        The logits come back on the inputs' device, wherever the layers ran.
+        """
         hidden_states = self.encoder(**tokenized, use_cache=False).last_hidden_state
         last_indices = last_token_indices(tokenized["attention_mask"])
         pooled_states = hidden_states[
             torch.arange(hidden_states.size(0), device=hidden_states.device),
-            last_indices,
+            last_indices.to(hidden_states.device),
         ]
-        return self.head(pooled_states.to(self.head.weight.dtype)).squeeze(-1).float()
+        logits = self.head(
+            pooled_states.to(self.head.weight.device, self.head.weight.dtype)
+        )
+        return logits.squeeze(-1).float().to(tokenized["attention_mask"].device)
 
 
 class RewardModel(torch.nn.Module):
@@ -131,6 +146,7 @@ class RewardModel(torch.nn.Module):
         max_tokens: int,
         lora_rank: int | None,
         gradient_checkpointing: bool = True,
+        device_map: str | None = None,
     ) -> None:
         """Build the encoder and load the tokenizer."""
         super().__init__()
@@ -152,7 +168,9 @@ class RewardModel(torch.nn.Module):
         self.text_prefix = (
             bos_token if bos_token is not None and not adds_bos_token else ""
         )
-        self.scorer = ScalarHeadEncoder(encoder_name, lora_rank, gradient_checkpointing)
+        self.scorer = ScalarHeadEncoder(
+            encoder_name, lora_rank, gradient_checkpointing, device_map
+        )
 
     def score(self, texts: list[str], device: str) -> torch.Tensor:
         """Tokenize texts and return one logit per text."""
@@ -207,25 +225,17 @@ class BradleyTerryRewardModel(RewardModel):
     model_type = "bradley_terry"
 
     def batch_logits(self, batch: Batch, device: str) -> torch.Tensor:
-        """Pointwise reward difference, one forward per side."""
-        first_rewards = self.score(
-            [
-                pointwise_text(prompt, response)
-                for prompt, response in zip(
-                    batch["prompt"], batch["first_response"], strict=True
-                )
-            ],
-            device,
-        )
-        second_rewards = self.score(
-            [
-                pointwise_text(prompt, response)
-                for prompt, response in zip(
-                    batch["prompt"], batch["second_response"], strict=True
-                )
-            ],
-            device,
-        )
+        """Pointwise reward difference, both sides in one forward.
+
+        One forward keeps a single autograd graph, and under FSDP gathers
+        each layer once rather than twice.
+        """
+        texts = [
+            pointwise_text(prompt, response)
+            for side in ("first_response", "second_response")
+            for prompt, response in zip(batch["prompt"], batch[side], strict=True)
+        ]
+        first_rewards, second_rewards = self.score(texts, device).chunk(2)
         return first_rewards - second_rewards
 
 
@@ -244,8 +254,16 @@ def trainable_state_dict(model: RewardModel) -> dict[str, torch.Tensor]:
     }
 
 
-def save_reward_model(model: RewardModel, path: Path) -> None:
-    """Save the trained parameters in bf16 with everything needed to rebuild."""
+def save_reward_model(
+    model: RewardModel, path: Path, state_dict: dict[str, torch.Tensor] | None = None
+) -> None:
+    """Save the trained parameters in bf16 with everything needed to rebuild.
+
+    ``state_dict``, the scorer's trainable tensors, stands in for the model's
+    own, which a sharded model cannot give whole.
+    """
+    if state_dict is None:
+        state_dict = trainable_state_dict(model)
     torch.save(
         {
             "model_type": model.model_type,
@@ -254,23 +272,23 @@ def save_reward_model(model: RewardModel, path: Path) -> None:
             "lora_rank": model.lora_rank,
             "state_dict": {
                 name: tensor.to("cpu", torch.bfloat16)
-                for name, tensor in trainable_state_dict(model).items()
+                for name, tensor in state_dict.items()
             },
         },
         path,
     )
 
 
-def load_reward_model(path: Path, device: str) -> RewardModel:
-    """Rebuild a saved reward model in eval mode on ``device``."""
+def load_reward_model(path: Path, placement: Placement) -> RewardModel:
+    """Rebuild a saved reward model for scoring, in eval mode."""
     checkpoint = torch.load(path, map_location="cpu", weights_only=True)
     model = REWARD_MODEL_CLASSES[checkpoint["model_type"]](
         checkpoint["encoder_name"],
         checkpoint["max_tokens"],
         checkpoint["lora_rank"],
+        device_map=placement.device_map,
     )
     assert set(trainable_state_dict(model)) == set(checkpoint["state_dict"])
     model.scorer.load_state_dict(checkpoint["state_dict"], strict=False)
-    model.to(device)
-    model.eval()
+    placement.prepare_for_inference(model)
     return model

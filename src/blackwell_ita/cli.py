@@ -9,6 +9,10 @@
 
 Every stage skips work whose output is already on the hub, so a stopped
 stage resumes when rerun.
+
+On a cluster without internet on its compute nodes (see the README's Sulis
+section): `prefetch` caches what the jobs read, `jobs` lists the Slurm jobs,
+`smoke` checks that a model fits, and `push` uploads what the jobs wrote.
 """
 
 import argparse
@@ -19,8 +23,8 @@ from pathlib import Path
 
 import numpy as np
 
-from blackwell_ita import pipeline, rob
-from blackwell_ita.runs import RUNS
+from blackwell_ita import distributed, hub, pipeline, rob
+from blackwell_ita.runs import CONFIGURATIONS, RUNS, smoke_jobs, stage_jobs
 
 
 def add_run_argument(parser: argparse.ArgumentParser) -> None:
@@ -106,6 +110,33 @@ def build_parser() -> argparse.ArgumentParser:
         choices=pipeline.SELECTION_SPLITS,
         default="test",
         help="The test split during development, the paper split once the analysis is frozen",
+    )
+    prefetch = subcommands.add_parser(
+        "prefetch",
+        help="Cache the run's models and hub files for offline jobs (login node)",
+    )
+    add_run_argument(prefetch)
+    subcommands.add_parser(
+        "push", help="Upload the local hub ($BLACKWELL_ITA_LOCAL_HUB) to the hub"
+    )
+    jobs = subcommands.add_parser(
+        "jobs", help="The Slurm jobs for a run's stages, or the smoke jobs, one a line"
+    )
+    job_set = jobs.add_mutually_exclusive_group(required=True)
+    job_set.add_argument("--run", choices=list(RUNS), help="The experiment run")
+    job_set.add_argument(
+        "--smoke", action="store_true", help="One smoke job per model of every run"
+    )
+    smoke = subcommands.add_parser(
+        "smoke",
+        help="A few full-length training steps and a scoring batch, measuring memory (GPU)",
+    )
+    smoke.add_argument(
+        "configuration", choices=list(CONFIGURATIONS), help="A gold or proxy name"
+    )
+    smoke.add_argument("--steps", type=int, default=3, help="Optimizer steps")
+    smoke.add_argument(
+        "--output", type=Path, help="Append the results to this tab-separated table"
     )
     add_rob_arguments(
         subcommands.add_parser(
@@ -227,36 +258,62 @@ def main(argv: list[str] | None = None) -> None:
     """Run one pipeline stage."""
     parser = build_parser()
     args = parser.parse_args(argv)
-    if args.command == "rob":
-        run_rob(args, parser)
-        return
-    device = pipeline.default_device()
     try:
-        if args.command == "data":
-            data = pipeline.build_data()
-            print(data["groups"]["split"].value_counts().to_string())
-            print(
-                f"{len(data['candidates'])} candidates, {len(data['winners'])} winners"
-            )
-            return
-        run = RUNS[args.run]
-        proxy_names = [configuration.name for configuration in run.proxies]
-        if getattr(args, "proxy", None) not in [None, *proxy_names]:
-            parser.error(f"run {run.name} has the proxies {', '.join(proxy_names)}")
-        match args.command:
-            case "train-gold":
-                metrics = pipeline.train_gold(run, device)
-                print(metrics[METRIC_COLUMNS].to_string(index=False))
-            case "score-gold":
-                print(pipeline.score_gold(run, args.split, device).to_string())
-            case "train-proxy":
-                metrics = pipeline.train_proxy(run, args.proxy, device)
-                print(metrics[METRIC_COLUMNS].to_string(index=False))
-            case "score-proxy":
-                scored = pipeline.score_proxy(run, args.proxy, args.split, device)
-                print(scored.to_string())
-            case "results":
-                tables = pipeline.result_tables(run, args.split)
-                print(pipeline.results_summary(tables, run.main_proxy))
+        output = run_command(args, parser)
     except pipeline.MissingInputError as error:
         parser.exit(1, f"blackwell-ita: {error}\n")
+    finally:
+        distributed.shutdown()
+    # Under torchrun every process runs the command, and only rank 0 reports
+    if output is not None and distributed.is_main_process():
+        print(output)
+
+
+def run_command(
+    args: argparse.Namespace, parser: argparse.ArgumentParser
+) -> str | None:
+    """Run the parsed command, returning what to print."""
+    match args.command:
+        case "rob":
+            run_rob(args, parser)
+            return None
+        case "data":
+            data = pipeline.build_data()
+            return (
+                data["groups"]["split"].value_counts().to_string()
+                + f"\n{len(data['candidates'])} candidates,"
+                f" {len(data['winners'])} winners"
+            )
+        case "push":
+            return "\n".join(f"pushed {name}" for name in hub.push_local_hub())
+        case "jobs":
+            jobs = smoke_jobs() if args.smoke else stage_jobs(RUNS[args.run])
+            return "\n".join(job.line() for job in jobs)
+        case "smoke":
+            from blackwell_ita.smoke import smoke_test
+
+            rows = smoke_test(
+                CONFIGURATIONS[args.configuration], args.steps, args.output
+            )
+            return None if rows is None else "\n".join(str(row) for row in rows)
+    run = RUNS[args.run]
+    proxy_names = [configuration.name for configuration in run.proxies]
+    if getattr(args, "proxy", None) not in [None, *proxy_names]:
+        parser.error(f"run {run.name} has the proxies {', '.join(proxy_names)}")
+    match args.command:
+        case "prefetch":
+            pipeline.prefetch_run(run)
+            return f"cached the {run.name} run's models and hub files"
+        case "train-gold":
+            return pipeline.train_gold(run)[METRIC_COLUMNS].to_string(index=False)
+        case "score-gold":
+            return pipeline.score_gold(run, args.split).to_string()
+        case "train-proxy":
+            metrics = pipeline.train_proxy(run, args.proxy)
+            return metrics[METRIC_COLUMNS].to_string(index=False)
+        case "score-proxy":
+            return pipeline.score_proxy(run, args.proxy, args.split).to_string()
+        case "results":
+            tables = pipeline.result_tables(run, args.split)
+            return pipeline.results_summary(tables, run.main_proxy)
+    raise AssertionError(f"unhandled command {args.command}")

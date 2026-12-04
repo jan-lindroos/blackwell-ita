@@ -1,6 +1,8 @@
 from itertools import islice
 
 import pandas as pd
+import pytest
+import torch
 
 from blackwell_ita.data import (
     PreferencePairDataset,
@@ -8,6 +10,7 @@ from blackwell_ita.data import (
     evaluation_loader,
     length_grouped_batches,
     longest_batch,
+    split_batch,
     split_datasets,
     training_batches,
 )
@@ -94,11 +97,24 @@ def test_training_batches_resume_exactly_where_an_uninterrupted_run_would_be():
         batch["prompt"] for batch in islice(training_batches(dataset, 3, 0, 4), 5)
     ]
     assert resumed_prompts == uninterrupted_prompts[4:]
-    # Three batches per epoch, and each epoch reshuffles
-    first_epoch = sorted(
-        prompt for batch in uninterrupted_prompts[:3] for prompt in batch
-    )
-    assert first_epoch == sorted(dataset[index]["prompt"] for index in range(7))
+    # Two full batches per epoch, the seventh example left out
+    assert all(len(prompts) == 3 for prompts in uninterrupted_prompts)
+    first_epoch = {prompt for batch in uninterrupted_prompts[:2] for prompt in batch}
+    assert len(first_epoch) == 6
+
+
+def test_split_batch_cuts_equal_consecutive_micro_batches():
+    batch = {
+        "prompt": ["a", "b", "c", "d"],
+        "first_response": ["e", "f", "g", "h"],
+        "second_response": ["i", "j", "k", "l"],
+        "target": torch.tensor([0.0, 0.25, 0.5, 1.0]),
+    }
+    first, second = split_batch(batch, 2)  # pyright: ignore[reportArgumentType]
+    assert first["prompt"] == ["a", "b"] and second["second_response"] == ["k", "l"]
+    assert second["target"].tolist() == [0.5, 1.0]
+    with pytest.raises(ValueError):
+        split_batch(batch, 3)  # pyright: ignore[reportArgumentType]
 
 
 def test_longest_batch_and_evaluation_loader_order_by_length():

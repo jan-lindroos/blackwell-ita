@@ -1,4 +1,3 @@
-import math
 from collections.abc import Iterator
 from typing import TypedDict
 
@@ -128,18 +127,49 @@ def training_batches(
     """Endless length-grouped training batches, starting at ``start_step``.
 
     Epoch ``e`` uses seed ``seed + e``, so a resumed run sees exactly the
-    batches an uninterrupted one would.
+    batches an uninterrupted one would. Every batch is full: the one short
+    batch an epoch can have is dropped, fewer than ``batch_size`` examples,
+    so a batch always splits evenly into micro-batches across GPUs.
     """
     lengths = [example_length(example) for example in dataset.examples]
-    batches_per_epoch = math.ceil(len(lengths) / batch_size)
-    epoch, position = divmod(start_step, batches_per_epoch)
+    epoch, position = divmod(start_step, full_batches_per_epoch(dataset, batch_size))
     while True:
-        for batch_indices in length_grouped_batches(lengths, batch_size, seed + epoch)[
-            position:
-        ]:
+        full_batches = [
+            batch_indices
+            for batch_indices in length_grouped_batches(
+                lengths, batch_size, seed + epoch
+            )
+            if len(batch_indices) == batch_size
+        ]
+        for batch_indices in full_batches[position:]:
             yield default_collate([dataset[index] for index in batch_indices])
         epoch += 1
         position = 0
+
+
+def full_batches_per_epoch(dataset: PreferencePairDataset, batch_size: int) -> int:
+    """Optimizer steps in an epoch of ``training_batches``."""
+    batch_count = len(dataset) // batch_size
+    if batch_count == 0:
+        raise ValueError(f"{len(dataset)} examples fill no batch of {batch_size}")
+    return batch_count
+
+
+def split_batch(batch: Batch, part_count: int) -> list[Batch]:
+    """``batch`` cut into ``part_count`` equal consecutive micro-batches."""
+    example_count = len(batch["target"])
+    if example_count % part_count:
+        raise ValueError(f"a batch of {example_count} does not split {part_count} ways")
+    part_size = example_count // part_count
+    return [
+        {
+            "prompt": batch["prompt"][start : start + part_size],
+            "first_response": batch["first_response"][start : start + part_size],
+            "second_response": batch["second_response"][start : start + part_size],
+            "target": batch["target"][start : start + part_size],
+        }
+        for start in range(0, example_count, part_size)
+    ]
 
 
 def longest_batch(dataset: PreferencePairDataset, batch_size: int) -> Batch:

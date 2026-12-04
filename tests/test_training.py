@@ -1,4 +1,5 @@
 import math
+from pathlib import Path
 
 import pandas as pd
 import pytest
@@ -9,6 +10,7 @@ from blackwell_ita.data import PreferencePairDataset
 from blackwell_ita.runs import GEMMA_RUN
 from blackwell_ita.training import (
     evaluate,
+    gradient_accumulation,
     logged_metrics,
     train_until_no_improvement,
 )
@@ -54,7 +56,7 @@ def tiny_train_dataset() -> PreferencePairDataset:
     return PreferencePairDataset(pairs, augment_presentation_order=False)
 
 
-def run_training(model: ScriptedModel, **overrides) -> float:
+def run_training(model: torch.nn.Module, **overrides) -> float:
     return train_until_no_improvement(
         **{
             "model": model,
@@ -66,7 +68,6 @@ def run_training(model: ScriptedModel, **overrides) -> float:
             "steps_per_round": 2,
             "patience": 2,
             "seed": 0,
-            "device": "cpu",
             "log_metrics": lambda row: None,
         }
         | overrides
@@ -101,34 +102,112 @@ class Interrupted(Exception):
     pass
 
 
-def test_resuming_from_saved_state_matches_an_uninterrupted_run():
+def test_resuming_from_saved_state_matches_an_uninterrupted_run(tmp_path):
     validation_accuracies = [0.3, 0.5, 0.4, 0.7, 0.7, 0.6]
     uninterrupted_model = ScriptedModel(validation_accuracies)
     uninterrupted_accuracy = run_training(uninterrupted_model)
-    saved_states = []
+    state_path = tmp_path / "state.pt"
+    saved_steps = []
 
-    def save_then_die_after_two_rounds(training_state: dict) -> None:
-        saved_states.append(training_state)
-        if len(saved_states) == 2:
+    def die_after_two_saves(path: Path) -> None:
+        saved_steps.append(torch.load(path, weights_only=True)["progress"]["step"])
+        if len(saved_steps) == 2:
             raise Interrupted
 
     with pytest.raises(Interrupted):
         run_training(
             ScriptedModel(validation_accuracies),
-            save_state=save_then_die_after_two_rounds,
+            state_path=state_path,
+            after_save=die_after_two_saves,
         )
+    assert saved_steps == [2, 4]
+    # A fresh model, as a requeued job builds, resumes from the file alone
     resumed_model = ScriptedModel(validation_accuracies[2:])
     resumed_steps = []
     resumed_accuracy = run_training(
         resumed_model,
-        saved_state=saved_states[-1],
+        state_path=state_path,
         log_metrics=lambda row: resumed_steps.append(row["step"]),
     )
     assert resumed_accuracy == uninterrupted_accuracy
-    assert resumed_model.weight.item() == pytest.approx(
-        uninterrupted_model.weight.item()
-    )
+    assert resumed_model.weight.item() == uninterrupted_model.weight.item()
     assert resumed_steps[0] == 5
+
+
+def test_resumable_state_is_also_saved_between_validations(tmp_path, monkeypatch):
+    saved_steps = []
+    uploaded_steps = []
+    save_training_state = training.save_training_state
+
+    def record_save(path, placement, model, optimizer, best_state, progress):
+        saved_steps.append(progress["step"])
+        save_training_state(path, placement, model, optimizer, best_state, progress)
+
+    monkeypatch.setattr(training, "save_training_state", record_save)
+    run_training(
+        ScriptedModel([0.1, 0.2, 0.3]),
+        max_steps=5,
+        checkpoint_interval_steps=3,
+        state_path=tmp_path / "state.pt",
+        after_save=lambda path: uploaded_steps.append(
+            torch.load(path, weights_only=True)["progress"]["step"]
+        ),
+    )
+    assert saved_steps == [2, 3, 4, 5]
+    # Only the validations' states are passed on, to go to the hub
+    assert uploaded_steps == [2, 4, 5]
+
+
+class MeanTargetModel(torch.nn.Module):
+    """Its loss pulls one weight towards each pair's target."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.weight = torch.nn.Parameter(torch.zeros(()))
+
+    def compute_loss(self, batch, device):
+        return ((self.weight - batch["target"]) ** 2).mean()
+
+    def batch_logits(self, batch, device):
+        return self.weight.detach().expand(len(batch["target"]))
+
+
+def four_pair_dataset() -> PreferencePairDataset:
+    pairs = pd.DataFrame(
+        {
+            "prompt": ["a", "bb", "ccc", "dddd"],
+            "response_a": ["x"] * 4,
+            "response_b": ["y"] * 4,
+            "preference": [1.0, 0.0, 0.5, 0.25],
+        }
+    )
+    return PreferencePairDataset(pairs, augment_presentation_order=True)
+
+
+@pytest.mark.parametrize("micro_batch_size", [1, 2])
+def test_gradient_accumulation_matches_one_whole_batch(micro_batch_size):
+    weights = []
+    for micro_batch in [None, micro_batch_size]:
+        model = MeanTargetModel()
+        run_training(
+            model,
+            train_dataset=four_pair_dataset(),
+            batch_size=4,
+            micro_batch_size=micro_batch,
+            max_steps=4,
+            patience=10,
+            steps_per_round=4,
+        )
+        weights.append(model.weight.item())
+    assert weights[0] == pytest.approx(weights[1], abs=1e-6)
+
+
+def test_a_batch_that_does_not_split_into_micro_batches_is_rejected():
+    with pytest.raises(ValueError):
+        gradient_accumulation(12, 5, 1)
+    assert gradient_accumulation(12, 2, 3) == 2
+    assert gradient_accumulation(8, 1, 1) == 8
+    assert gradient_accumulation(12, None, 3) == 1
 
 
 class FixedLogitModel(torch.nn.Module):
@@ -173,9 +252,9 @@ def test_ensure_trained_skips_training_when_the_checkpoint_is_on_the_hub(monkeyp
         raise AssertionError("training ran although the checkpoint exists")
 
     monkeypatch.setattr(training, "train_reward_model", fail_training)
-    assert training.ensure_trained(
-        GEMMA_RUN.gold, pd.DataFrame(), "prefix", "cpu"
-    ).equals(saved_metrics)
+    assert training.ensure_trained(GEMMA_RUN.gold, pd.DataFrame(), "prefix").equals(
+        saved_metrics
+    )
 
 
 def test_train_until_no_improvement_stops_at_the_step_cap():

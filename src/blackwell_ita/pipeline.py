@@ -7,9 +7,9 @@ from collections.abc import Callable
 
 import numpy as np
 import pandas as pd
-import torch
 
 from blackwell_ita.data import PreferencePairDataset, evaluation_loader
+from blackwell_ita.distributed import Placement
 from blackwell_ita.evaluation import (
     MAIN_METHODS,
     WELFARES,
@@ -40,6 +40,7 @@ from blackwell_ita.hub import (
     REWARD_MODELS_REPOSITORY,
     ensure_hub_dataframe,
     hub_file_exists,
+    prefetch,
     read_hub_dataframe,
     upload_dataframe,
 )
@@ -50,6 +51,7 @@ from blackwell_ita.training import (
     RewardModelConfiguration,
     ensure_trained,
     evaluate,
+    inference_placement,
     load_trained,
 )
 
@@ -68,11 +70,6 @@ SUBSET_COUNT = 50
 
 class MissingInputError(RuntimeError):
     """An earlier stage's output is not on the hub yet."""
-
-
-def default_device() -> str:
-    """The GPU when there is one."""
-    return "cuda" if torch.cuda.is_available() else "cpu"
 
 
 def require_on_hub(
@@ -120,18 +117,31 @@ def build_data() -> dict[str, pd.DataFrame]:
     }
 
 
-def train_gold(run: ExperimentRun, device: str) -> pd.DataFrame:
+def prefetch_run(run: ExperimentRun) -> None:
+    """Cache every model and hub file the run's GPU stages read, for offline jobs."""
+    prefetch(
+        sorted(
+            {configuration.encoder_name for configuration in [run.gold, *run.proxies]}
+        ),
+        {
+            ARTIFACTS_REPOSITORY: sorted({DATA_PREFIX, run.gold_prefix}),
+            REWARD_MODELS_REPOSITORY: [run.gold_prefix, run.selector_prefix],
+        },
+    )
+
+
+def train_gold(run: ExperimentRun) -> pd.DataFrame:
     """Train the run's gold on human rankings, returning its metrics."""
     rankings = read_data("rankings.parquet")
     # The paper questions stay out of the gold's training and early stopping
     human_pairs = habermas_pairs(rankings[rankings["split"] != "paper"])  # pyright: ignore[reportArgumentType]
-    return ensure_trained(run.gold, human_pairs, run.gold_prefix, device)
+    return ensure_trained(run.gold, human_pairs, run.gold_prefix)
 
 
 def checkpoint_loader(
     configuration: RewardModelConfiguration,
     prefix: str,
-    device: str,
+    placement: Placement,
     train_command: str,
 ) -> Callable[[], RewardModel]:
     """Load the checkpoint on first call only, so a fully scored stage never loads it."""
@@ -144,7 +154,7 @@ def checkpoint_loader(
             prefix,
             train_command,
         )
-        return load_trained(configuration, prefix, device)
+        return load_trained(configuration, prefix, placement)
 
     return load
 
@@ -154,7 +164,8 @@ def score_pools(
     prefix: str,
     keyed_inputs: dict[str, dict],
     load_model: Callable[[], RewardModel],
-    device: str,
+    placement: Placement,
+    batch_size: int,
     score_one: Callable[..., np.ndarray] = participant_preference_tensor,
 ) -> dict[str, np.ndarray]:
     """Score every pool not yet in the hub file, resuming where it stopped."""
@@ -163,11 +174,13 @@ def score_pools(
         filename,
         prefix,
         keyed_inputs,
-        lambda inputs: score_one(load_model(), device=device, **inputs),
+        lambda inputs: score_one(
+            load_model(), device=placement.device, batch_size=batch_size, **inputs
+        ),
     )
 
 
-def score_gold(run: ExperimentRun, splits: list[str], device: str) -> pd.Series:
+def score_gold(run: ExperimentRun, splits: list[str]) -> pd.Series:
     """The gold's participant tensors per split, its win rates against the
     deliberation winners and, with the paper split, its paper metrics.
 
@@ -176,15 +189,22 @@ def score_gold(run: ExperimentRun, splits: list[str], device: str) -> pd.Series:
     pool_inputs = scoring_inputs(
         read_data("groups.parquet"), read_data("candidates.parquet")
     )
+    placement = inference_placement(run.gold)
     load_model = checkpoint_loader(
-        run.gold, run.gold_prefix, device, f"train-gold --run {run.name}"
+        run.gold, run.gold_prefix, placement, f"train-gold --run {run.name}"
     )
+    batch_size = run.gold.scoring_batch_size
     scored_counts = {}
     for split_name in splits:
         filename = f"gold_{split_name}.npz"
         scored_counts[filename] = len(
             score_pools(
-                filename, run.gold_prefix, pool_inputs[split_name], load_model, device
+                filename,
+                run.gold_prefix,
+                pool_inputs[split_name],
+                load_model,
+                placement,
+                batch_size,
             )
         )
     # Only the gold sees the deliberation winners, as a fixed opponent in grading
@@ -205,12 +225,15 @@ def score_gold(run: ExperimentRun, splits: list[str], device: str) -> pd.Series:
                 run.gold_prefix,
                 winner_inputs,
                 load_model,
-                device,
+                placement,
+                batch_size,
                 score_one=participant_winner_rates,
             )
         )
     if "paper" in splits:
-        gold_paper_metrics(run, read_data("rankings.parquet"), load_model, device)
+        gold_paper_metrics(
+            run, read_data("rankings.parquet"), load_model, placement.device
+        )
     return pd.Series(scored_counts, name="scored_pools")
 
 
@@ -229,7 +252,7 @@ def gold_paper_metrics(
         )
         metrics = evaluate(
             load_model(),
-            evaluation_loader(paper_pairs, run.gold.batch_size),
+            evaluation_loader(paper_pairs, run.gold.scoring_batch_size),
             device,
         )
         return pd.DataFrame([{"split": "paper"} | metrics])
@@ -242,7 +265,7 @@ def gold_paper_metrics(
     )
 
 
-def train_proxy(run: ExperimentRun, proxy_name: str, device: str) -> pd.DataFrame:
+def train_proxy(run: ExperimentRun, proxy_name: str) -> pd.DataFrame:
     """Train one of the run's proxies on its gold's labels, returning its metrics."""
     configuration = run.proxy(proxy_name)
     groups = read_data("groups.parquet")
@@ -259,21 +282,20 @@ def train_proxy(run: ExperimentRun, proxy_name: str, device: str) -> pd.DataFram
     proxy_pairs = gold_pairs(
         training_groups, read_data("candidates.parquet"), gold_tensors
     )
-    return ensure_trained(configuration, proxy_pairs, run.selector_prefix, device)
+    return ensure_trained(configuration, proxy_pairs, run.selector_prefix)
 
 
-def score_proxy(
-    run: ExperimentRun, proxy_name: str, splits: list[str], device: str
-) -> pd.Series:
+def score_proxy(run: ExperimentRun, proxy_name: str, splits: list[str]) -> pd.Series:
     """One proxy's participant tensors per split. Returns the scored pool count per file."""
     configuration = run.proxy(proxy_name)
     pool_inputs = scoring_inputs(
         read_data("groups.parquet"), read_data("candidates.parquet")
     )
+    placement = inference_placement(configuration)
     load_model = checkpoint_loader(
         configuration,
         run.selector_prefix,
-        device,
+        placement,
         f"train-proxy --run {run.name} --proxy {proxy_name}",
     )
     scored_counts = {}
@@ -281,7 +303,12 @@ def score_proxy(
         filename = f"proxy_{split_name}_{proxy_name}.npz"
         scored_counts[filename] = len(
             score_pools(
-                filename, run.gold_prefix, pool_inputs[split_name], load_model, device
+                filename,
+                run.gold_prefix,
+                pool_inputs[split_name],
+                load_model,
+                placement,
+                configuration.scoring_batch_size,
             )
         )
     return pd.Series(scored_counts, name="scored_pools")

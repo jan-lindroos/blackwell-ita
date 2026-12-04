@@ -1,8 +1,17 @@
+from dataclasses import replace
+
 import pytest
 
 from blackwell_ita.habermas import DATA_PREFIX
 from blackwell_ita.models import REWARD_MODEL_CLASSES
-from blackwell_ita.runs import GEMMA_RUN, QWEN_RUN, RUNS
+from blackwell_ita.runs import (
+    CONFIGURATIONS,
+    GEMMA_RUN,
+    QWEN_RUN,
+    RUNS,
+    smoke_jobs,
+    stage_jobs,
+)
 
 
 def test_runs_are_keyed_by_name():
@@ -71,3 +80,59 @@ def test_the_qwen_run_fully_fine_tunes_a_qwen_gold_and_llama_proxies():
         configuration.lora_rank is None
         for configuration in [QWEN_RUN.gold, *QWEN_RUN.proxies]
     )
+
+
+def test_every_batch_splits_evenly_on_the_gpus_its_job_asks_for():
+    for configuration in CONFIGURATIONS.values():
+        accumulation = configuration.gradient_accumulation(configuration.processes)
+        assert (
+            configuration.micro_batch_size or 1
+        ) * accumulation * configuration.processes == configuration.batch_size
+        # A Sulis A100 node has three GPUs
+        assert 1 <= configuration.gpu_count <= 3
+
+
+def test_the_placements_match_the_memory_plan():
+    assert GEMMA_RUN.gold.sharding == "model_parallel"
+    assert GEMMA_RUN.gold.batch_size == 8
+    assert GEMMA_RUN.gold.gradient_accumulation(1) == 8
+    assert {proxy.sharding for proxy in GEMMA_RUN.proxies} == {"fsdp"}
+    assert QWEN_RUN.gold.sharding == "fsdp"
+    assert {(proxy.sharding, proxy.gpu_count) for proxy in QWEN_RUN.proxies} == {
+        ("none", 1)
+    }
+
+
+def test_a_configuration_that_cannot_split_its_batch_fails_at_definition():
+    with pytest.raises(ValueError):
+        replace(QWEN_RUN.gold, micro_batch_size=5)
+    with pytest.raises(ValueError):
+        replace(QWEN_RUN.gold, sharding="none")
+
+
+@pytest.mark.parametrize("run", list(RUNS.values()), ids=list(RUNS))
+def test_stage_jobs_come_after_the_jobs_they_need(run):
+    jobs = stage_jobs(run)
+    seen = set()
+    for job in jobs:
+        assert set(job.after) <= seen
+        seen.add(job.name)
+    assert len(seen) == len(jobs)
+    by_name = {job.name: job for job in jobs}
+    assert by_name["train-gold"].gpus == run.gold.gpu_count
+    assert by_name["train-gold"].processes == run.gold.processes
+    assert by_name["results"].kind == "cpu"
+    assert set(by_name["results"].after) == {
+        f"score-{proxy.name}" for proxy in run.proxies
+    }
+    # Only a model-parallel model scores on more than one GPU, in one process
+    assert all(
+        job.processes == 1 for job in jobs if job.arguments[0].startswith("score")
+    )
+
+
+def test_the_job_line_is_what_submit_sh_reads():
+    job = stage_jobs(QWEN_RUN)[1]
+    assert job.line() == "score-gold train-gold gpu 1 1 24:00:00 score-gold --run qwen"
+    assert len(smoke_jobs()) == len(CONFIGURATIONS)
+    assert all(job.hours == 1 and job.kind == "smoke" for job in smoke_jobs())

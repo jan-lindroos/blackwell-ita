@@ -46,6 +46,11 @@ uv run blackwell-ita results     --run gemma
 For the `qwen` run the proxies are `llama3_1b_bradley_terry` and
 `llama3_1b_pairwise`. `blackwell-ita <command> --help` lists every option.
 
+A configuration sharded with FSDP (the Qwen3-4B models) trains with one
+process per GPU, `uv run torchrun --standalone --nproc-per-node=3 --no-python
+blackwell-ita train-gold --run qwen`; started as one process it trains on
+one GPU, or the CPU. `src/blackwell_ita/distributed.py` makes that choice.
+
 | Command       | What it does                                                                                     | Needs                    |
 | ------------- | ------------------------------------------------------------------------------------------------ | ------------------------ |
 | `data`        | Question splits, deliberation groups, candidate pools and the groups' deliberation winners       | Claude API key           |
@@ -55,6 +60,10 @@ For the `qwen` run the proxies are `llama3_1b_bradley_terry` and
 | `score-proxy` | One proxy's preferences on the test and paper pools                                              | GPU                      |
 | `results`     | Result tables for one split (`--split test` or `paper`), uploaded and printed                    | CPU only                 |
 | `rob`         | RoB sweep over local proxy and gold NPZs, written as CSV to stdout                               | CPU only, no hub access  |
+| `prefetch`    | Caches a run's model weights and hub files, for jobs without internet                            | Internet                 |
+| `push`        | Uploads what offline jobs wrote to `$BLACKWELL_ITA_LOCAL_HUB`                                     | Internet                 |
+| `jobs`        | A run's Slurm jobs, or the smoke jobs, one a line, for `slurm/submit.sh`                         | Nothing                  |
+| `smoke`       | A few full-length training steps and a scoring batch for one model, measuring GPU memory         | GPU                      |
 
 Every hub command needs a Hugging Face token with write access to the
 `blackwell-ita` organisation (`hf auth login`, or `HF_TOKEN`). The Llama
@@ -63,7 +72,11 @@ proxies are gated: the token's account must have accepted Meta's licence.
 Biases (`wandb login`).
 
 Each command skips work whose output is already on the hub, so a stopped
-command resumes where it left off when rerun. `data` never regenerates the
+command resumes where it left off when rerun. Training saves its full state
+(weights, AdamW state, step, best weights so far) to local disk at every
+validation, under `$BLACKWELL_ITA_STATE_DIR` (default
+`~/.cache/blackwell-ita/training-state`), and resumes from it; the state is
+deleted once the checkpoint is uploaded. `data` never regenerates the
 candidate pools once they are uploaded.
 
 ## Artifacts on the hub
@@ -86,7 +99,113 @@ The shared data sits under `habermas-gold` because it predates named runs.
 
 ## Sulis
 
-To be written: Slurm scripts and multi-GPU training for the Sulis cluster.
+The final retrain of both runs is set up for the
+[Sulis](https://sulis-hpc.github.io) cluster's A100 nodes, three 40 GB GPUs
+each, through the scripts in `slurm/`:
+
+| Script            | Where      | Purpose                                                                 |
+| ----------------- | ---------- | ----------------------------------------------------------------------- |
+| `env.sh`          | sourced    | Paths under `$BLACKWELL_ITA_WORK`, partitions, the offline job settings |
+| `setup.sh`        | login node | One time: installs uv, syncs the locked environment, logs in            |
+| `prefetch.sh`     | login node | Downloads the runs' model weights and hub files                         |
+| `submit.sh`       | login node | Queues a run's stages in dependency order, or the smoke jobs            |
+| `stage.sbatch`    | job        | Runs any one stage, under torchrun when it has several processes        |
+| `smoke.sbatch`    | job        | Checks driver and CUDA, measures one model's memory and speed           |
+| `push.sh`         | login node | Uploads the jobs' results to the hub and syncs their wandb runs         |
+
+**Offline jobs.** The compute nodes are assumed to have no internet, and the
+login nodes allow downloads but no compute. So `prefetch.sh` fills the
+Hugging Face cache (`$HF_HOME`), jobs run with `HF_HUB_OFFLINE=1`, and every
+upload a job makes lands instead in a local mirror of the hub,
+`$BLACKWELL_ITA_LOCAL_HUB`, which later stages read first. `push.sh` uploads
+the mirror, and syncs the offline wandb runs, from the login node. One path
+for everything, and nothing is lost if the network or the hub is down.
+
+**Memory**, at 2048 tokens (the arithmetic is in `src/blackwell_ita/runs.py`;
+the smoke jobs measure it):
+
+| Model                     | Training                                                                  | Scoring              |
+| ------------------------- | ------------------------------------------------------------------------- | -------------------- |
+| Gemma 4 31B gold, LoRA    | 3 GPUs, layers split by `device_map`, ~21 GB weights each, 8 x 1 sequence | same split, batch 8  |
+| Qwen3-4B, full fine-tune  | 3 GPUs, FSDP2: 64 GB of fp32 weights and AdamW state, ~21 GB each, 2 x 2 sequences per GPU | 1 GPU, bf16 |
+| Llama-3.2-1B, full fine-tune | 1 GPU: 20 GB of fp32 weights and AdamW state, 3 x 4 sequences          | 1 GPU, bf16          |
+
+Batches stay at 8 (Gemma) and 12 pairs per optimizer step whatever the
+hardware: each configuration's `micro_batch_size` sets the micro-batches and
+gradient accumulation makes up the rest.
+
+**Resuming.** A stage job is requeued ten minutes before its time limit and
+after preemption, and picks up where its last saved state left it: training
+from its last validation (every 1000 steps, or every 100 for the Gemma gold),
+scoring from its last 10 pools. Resubmitting a run does the same, and stages
+already done finish in seconds.
+
+### One-time setup
+
+On a login node:
+
+```sh
+git clone <this repository> blackwell-ita && cd blackwell-ita
+echo 'export SULIS_ACCOUNT=suxxx-yourproject' >> ~/.bashrc && source ~/.bashrc
+bash slurm/setup.sh                 # uv, the environment, hf and wandb logins
+bash slurm/prefetch.sh gemma qwen   # ~75 GB of weights, plus the data
+```
+
+Everything goes under `~/blackwell-ita-work` unless `BLACKWELL_ITA_WORK` says
+otherwise. The hub must already hold the shared data (`blackwell-ita data`,
+which needs the Claude API, so run it elsewhere). A configuration whose
+checkpoint is already on the hub is not retrained: delete the old checkpoint
+first for a fresh retrain. Rerun `prefetch.sh` after anything changes on the
+hub from elsewhere.
+
+### Smoke test
+
+```sh
+bash slurm/submit.sh smoke                      # one gpu-devel job per model
+squeue --me                                     # wait for them to finish
+column -t -s $'\t' ~/blackwell-ita-work/smoke.tsv
+```
+
+Each model gets a `train` and a `score` row. Check:
+
+- The head of each log in `~/blackwell-ita-work/logs/` prints the driver
+  version and `cuda available: True`. If CUDA is unavailable the driver is
+  too old for the CUDA 12.6 build of torch: point `[tool.uv.sources]` in
+  `pyproject.toml` at an older wheel index (`cu124` matches Sulis's own
+  PyTorch module), `uv lock`, and rerun `setup.sh`.
+- `peak_gib_per_gpu` stays below about 36 on every GPU, leaving headroom on
+  the 40 GB cards for fragmentation and for longer evaluation batches. If a
+  `train` row is too high, halve that model's `micro_batch_size` in
+  `runs.py` (gradient accumulation adapts); if a `score` row is, halve its
+  `scoring_batch_size`. A model missing from the table ran out of memory or
+  failed: its log says which.
+- `seconds` is the time of one optimizer step. Times the steps in an epoch
+  (training pairs, doubled by order swaps, over the batch size) it gives the
+  training time; a stage longer than 48 hours requeues and carries on, but
+  costs queue time.
+- `state_save_seconds` and `state_load_seconds` are the cost of each
+  resumable save, about 64 GB for a 4B model.
+
+### A full run
+
+```sh
+bash slurm/submit.sh qwen    # train-gold, score-gold, then per proxy train and score, then results
+bash slurm/submit.sh gemma   # independent of qwen, so both can queue at once
+squeue --me
+bash slurm/push.sh           # after the results jobs, or any time to share progress
+```
+
+`submit.sh` prints each job's ID; its log is
+`~/blackwell-ita-work/logs/<run>-<stage>-<job id>.out`, and the `results`
+log ends with the result tables. If a job fails, the jobs after it never
+start: `scancel` them, fix the cause, and run `submit.sh` again. For the
+paper split once the analysis is frozen:
+
+```sh
+sbatch --account="$SULIS_ACCOUNT" --partition=compute --cpus-per-task=16 \
+    --time=8:00:00 --output="$HOME/blackwell-ita-work/logs/%x-%j.out" \
+    slurm/stage.sbatch results --run qwen --split paper
+```
 
 ## Development
 

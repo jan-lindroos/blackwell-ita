@@ -97,6 +97,7 @@ name = "blackwell-ita"
 version = "0.1.0"
 source = { editable = "." }
 dependencies = [
+    { name = "accelerate" },
     { name = "anthropic" },
     { name = "cvxpy" },
     { name = "huggingface-hub" },
@@ -119,6 +120,7 @@ dev = [
 
 [package.metadata]
 requires-dist = [
+    { name = "accelerate" },
     { name = "anthropic", specifier = ">=1.15.0" },
     { name = "cvxpy", specifier = ">=1.9.3" },
     { name = "huggingface-hub" },
