@@ -7,10 +7,10 @@ import numpy as np
 def blackwell_winner(
     preference_tensor: np.ndarray, threshold: float = 0.5
 ) -> np.ndarray:
-    """Policy minimising the worst shortfall below ``threshold`` over heads.
+    """Policy minimising the worst shortfall below ``threshold`` over groups.
 
     The orthant target set {z : z_k >= threshold}: minimise the largest
-    max(0, threshold - P_k(policy, e_i)) over pure opponents i and heads k,
+    max(0, threshold - P_k(policy, e_i)) over pure opponents i and groups k,
     as a linear programme in epigraph form.
     """
     return target_set_winner(
@@ -118,7 +118,7 @@ def nash_target_winner(
 
 
 def robust_nash_winner(preference_tensor: np.ndarray) -> np.ndarray:
-    """Policy maximising the worst comparator's geometric mean of head win rates.
+    """Policy maximising the worst comparator's geometric mean of group win rates.
 
     The level-free Nash target: at its own optimum level the target set is
     reached exactly, so no level has to be chosen in advance.
@@ -157,7 +157,7 @@ def budgeted_nash_winner(
 
     Maximises the worst Nash welfare over every skew-symmetric kernel whose root
     mean square deviation from the tensor, under uniform reference weights, is
-    at most 3/2 of the budget in every head. Each head's win rate against a
+    at most 3/2 of the budget in every group. Each group's win rate against a
     pure opponent is its dual column problem: the opponent's own half plus the
     largest penalised score of the remaining mass.
     """
@@ -171,24 +171,24 @@ def budgeted_nash_winner(
         or error_budget < 0
     ):
         raise ValueError("Invalid preference tensor or error budget")
-    head_count, candidate_count = preference_tensor.shape[:2]
+    group_count, candidate_count = preference_tensor.shape[:2]
     policy = cp.Variable(candidate_count, nonneg=True)
     level = cp.Variable()
-    floors = cp.Variable((head_count, candidate_count), nonneg=True)
+    floors = cp.Variable((group_count, candidate_count), nonneg=True)
     mass_by_row = cp.reshape(policy, (candidate_count, 1), order="F") @ np.ones(
         (1, candidate_count)
     )
     # Every ordered pair has reference weight 1 / n^2 and its reverse moves with it
     penalty = 1.5 * error_budget * candidate_count / np.sqrt(2)
     constraints = [cp.sum(policy) == 1]
-    for head in range(head_count):
+    for group in range(group_count):
         scores = cp.Variable((candidate_count, candidate_count), nonneg=True)
         constraints += [
             scores <= mass_by_row,
             cp.diag(scores) == 0,
-            floors[head] + penalty * cp.norm(scores, 2, axis=0)
+            floors[group] + penalty * cp.norm(scores, 2, axis=0)
             <= policy / 2
-            + cp.sum(cp.multiply(preference_tensor[head], scores), axis=0),
+            + cp.sum(cp.multiply(preference_tensor[group], scores), axis=0),
         ]
     constraints += [
         cp.geo_mean(floors[:, opponent]) >= level for opponent in range(candidate_count)
@@ -208,7 +208,7 @@ def budgeted_nash_winner(
 def nash_shortfall(values: np.ndarray, threshold: float) -> np.ndarray:
     """Per column, the smallest t >= 0 with geometric mean of values + t >= threshold.
 
-    Values are (head, column) in [0, 1]. Bisection on [0, threshold], since
+    Values are (group, column) in [0, 1]. Bisection on [0, threshold], since
     adding the threshold itself always reaches the target.
     """
     low = np.zeros(values.shape[1])
@@ -223,12 +223,12 @@ def nash_shortfall(values: np.ndarray, threshold: float) -> np.ndarray:
 
 
 def von_neumann_winner(preference_matrix: np.ndarray) -> np.ndarray:
-    """Nash equilibrium of the symmetric game: the one-head Blackwell winner."""
+    """Nash equilibrium of the symmetric game: the one-group Blackwell winner."""
     return blackwell_winner(preference_matrix[None])
 
 
 def scalarised_nash(preference_tensor: np.ndarray) -> np.ndarray:
-    """Von Neumann winner of the head-averaged preference matrix."""
+    """Von Neumann winner of the group-averaged preference matrix."""
     return von_neumann_winner(preference_tensor.mean(axis=0))
 
 
@@ -245,33 +245,24 @@ def uniform_policy(candidate_count: int) -> np.ndarray:
 
 
 def max_mean_win_rate(preference_tensor: np.ndarray) -> np.ndarray:
-    """The candidate with the highest head-averaged win rate against a uniform opponent."""
+    """The candidate with the highest group-averaged win rate against a uniform opponent."""
     scores = preference_tensor.mean(axis=(0, 2))
     return np.eye(len(scores))[scores.argmax()]
 
 
-def best_of_n(rewards: np.ndarray, weights: np.ndarray | None = None) -> np.ndarray:
-    """Pick the largest weighted scalar reward; rewards are (head, candidate).
+def best_of_n(rewards: np.ndarray) -> np.ndarray:
+    """Pick the largest group-averaged reward; rewards are (group, candidate).
 
     These are raw pointwise rewards, not averages of pairwise win probabilities.
     Ties choose the first candidate, as in max_mean_win_rate.
     """
     if rewards.ndim != 2 or 0 in rewards.shape or not np.isfinite(rewards).all():
-        raise ValueError("Expected finite scalar rewards, shape (head, candidate)")
-    if weights is None:
-        weights = np.full(rewards.shape[0], 1 / rewards.shape[0])
-    if (
-        weights.shape != (rewards.shape[0],)
-        or not np.isfinite(weights).all()
-        or (weights < 0).any()
-        or not np.isclose(weights.sum(), 1)
-    ):
-        raise ValueError("Scalar weights must be nonnegative and sum to one")
-    return np.eye(rewards.shape[1])[(weights @ rewards).argmax()]
+        raise ValueError("Expected finite scalar rewards, shape (group, candidate)")
+    return np.eye(rewards.shape[1])[rewards.mean(axis=0).argmax()]
 
 
 def maximin(preference_tensor: np.ndarray) -> np.ndarray:
-    """The candidate whose worst-off head has the highest win rate against a uniform opponent."""
+    """The candidate whose worst-off group has the highest win rate against a uniform opponent."""
     scores = preference_tensor.mean(axis=2).min(axis=0)
     return np.eye(len(scores))[scores.argmax()]
 

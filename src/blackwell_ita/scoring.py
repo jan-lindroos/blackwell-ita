@@ -19,7 +19,7 @@ def pairwise_preference_tensor(
     batch_size: int = 64,
     scored_pairs: list[tuple[int, int]] | None = None,
 ) -> np.ndarray:
-    """Skew-symmetrised win probabilities, shape (head, response, response).
+    """Skew-symmetrised win probabilities, shape (response, response).
 
     Both presentation orders of every pair are scored, then
     P <- (P + 1 - P^T) / 2 with 1/2 on the diagonal. ``scored_pairs`` limits
@@ -47,15 +47,13 @@ def pairwise_preference_tensor(
         device,
         batch_size,
     )
-    preference_tensor = np.full(
-        (probabilities.shape[1], response_count, response_count), np.nan
-    )
-    preference_tensor[:, np.arange(response_count), np.arange(response_count)] = 0.5
-    for (first_index, second_index), head_probabilities in zip(
+    preference_matrix = np.full((response_count, response_count), np.nan)
+    np.fill_diagonal(preference_matrix, 0.5)
+    for (first_index, second_index), probability in zip(
         index_pairs, probabilities, strict=True
     ):
-        preference_tensor[:, first_index, second_index] = head_probabilities
-    return (preference_tensor + 1.0 - preference_tensor.transpose(0, 2, 1)) / 2.0
+        preference_matrix[first_index, second_index] = probability
+    return (preference_matrix + 1.0 - preference_matrix.T) / 2.0
 
 
 def pair_probabilities(
@@ -64,7 +62,7 @@ def pair_probabilities(
     device: str,
     batch_size: int = 64,
 ) -> np.ndarray:
-    """Probability the first response wins, shape (pair, head), for (prompt, first, second) pairs."""
+    """Probability the first response wins, shape (pair,), for (prompt, first, second) pairs."""
     pair_texts = [
         truncated_pairwise_text(
             prompt, first_response, second_response, model.tokenizer, model.max_tokens
@@ -97,7 +95,7 @@ def win_rates_against(
     device: str,
     batch_size: int = 64,
 ) -> np.ndarray:
-    """Each response's probability of beating ``opponent``, shape (head, response).
+    """Each response's probability of beating ``opponent``, shape (response,).
 
     Both presentation orders are scored and averaged as in
     ``pairwise_preference_tensor``. A Bradley-Terry model scores each text once.
@@ -105,7 +103,7 @@ def win_rates_against(
     if model.model_type == "bradley_terry":
         return bradley_terry_preference_tensor(
             model, prompt, [*responses, opponent], device, batch_size
-        )[:, :-1, -1]
+        )[:-1, -1]
     probabilities = pair_probabilities(
         model,
         [(prompt, response, opponent) for response in responses]
@@ -114,8 +112,8 @@ def win_rates_against(
         batch_size,
     )
     return (
-        (probabilities[: len(responses)] + 1.0 - probabilities[len(responses) :]) / 2.0
-    ).T
+        probabilities[: len(responses)] + 1.0 - probabilities[len(responses) :]
+    ) / 2.0
 
 
 def bradley_terry_preference_tensor(
@@ -125,20 +123,23 @@ def bradley_terry_preference_tensor(
     device: str,
     batch_size: int = 64,
 ) -> np.ndarray:
-    """Win probabilities sigmoid(r_i - r_j), shape (head, response, response)."""
+    """Win probabilities sigmoid(r_i - r_j), shape (response, response)."""
     rewards = bradley_terry_rewards(model, prompt, responses, device, batch_size)
     return rewards_to_preferences(rewards)
 
 
 def rewards_to_preferences(rewards: np.ndarray) -> np.ndarray:
-    """Convert raw (head, response) BT rewards into complementary probabilities."""
+    """Convert (..., response) BT rewards into complementary probabilities.
+
+    Leading axes, such as participants, carry through.
+    """
     values = torch.as_tensor(rewards)
-    return torch.sigmoid(values[:, :, None] - values[:, None, :]).numpy()
+    return torch.sigmoid(values[..., :, None] - values[..., None, :]).numpy()
 
 
 def preferences_to_rewards(preference_tensor: np.ndarray) -> np.ndarray:
-    """Invert ``rewards_to_preferences``, recovering (head, response) rewards up to a per-head constant."""
-    return np.log(preference_tensor / (1.0 - preference_tensor)).mean(axis=2)
+    """Invert ``rewards_to_preferences``, recovering rewards up to a constant per leading index."""
+    return np.log(preference_tensor / (1.0 - preference_tensor)).mean(axis=-1)
 
 
 def bradley_terry_rewards(
@@ -148,7 +149,7 @@ def bradley_terry_rewards(
     device: str,
     batch_size: int = 64,
 ) -> np.ndarray:
-    """Raw scalar rewards, shape (head, response), retained for best-of-N."""
+    """Raw scalar rewards, shape (response,)."""
     response_texts = [pointwise_text(prompt, response) for response in responses]
     with torch.no_grad():
         rewards = torch.cat(
@@ -156,7 +157,7 @@ def bradley_terry_rewards(
                 model.score(response_texts[start : start + batch_size], device).cpu()
                 for start in range(0, len(response_texts), batch_size)
             ]
-        ).T
+        )
     return rewards.float().numpy()
 
 

@@ -24,7 +24,7 @@ class FirstResponseLengthModel:
             len(text.split("[RESPONSE 1]\n")[1].split("\n\n[RESPONSE 2]")[0])
             for text in texts
         ]
-        return torch.tensor([[1.0 + 0.1 * length] for length in first_lengths])
+        return torch.tensor([1.0 + 0.1 * length for length in first_lengths])
 
 
 def test_pairwise_preference_tensor_cancels_presentation_order_bias():
@@ -35,12 +35,12 @@ def test_pairwise_preference_tensor_cancels_presentation_order_bias():
         "cpu",
         batch_size=2,
     )
-    assert tensor.shape == (1, 3, 3)
-    assert np.allclose(tensor + tensor.transpose(0, 2, 1), 1.0)
-    assert np.allclose(np.diagonal(tensor[0]), 0.5)
+    assert tensor.shape == (3, 3)
+    assert np.allclose(tensor + tensor.T, 1.0)
+    assert np.allclose(np.diagonal(tensor), 0.5)
     # A constant first-position bonus cancels, leaving the longer response ahead
-    assert tensor[0, 1, 0] > 0.5
-    assert tensor[0, 1, 2] > 0.5
+    assert tensor[1, 0] > 0.5
+    assert tensor[1, 2] > 0.5
 
 
 def test_pairwise_preference_tensor_scores_only_the_sampled_pairs():
@@ -60,8 +60,8 @@ def test_pairwise_preference_tensor_scores_only_the_sampled_pairs():
     )
     scored = np.eye(3, dtype=bool)
     scored[0, 2] = scored[2, 0] = True
-    assert np.allclose(sampled[0][scored], full[0][scored])
-    assert np.isnan(sampled[0][~scored]).all()
+    assert np.allclose(sampled[scored], full[scored])
+    assert np.isnan(sampled[~scored]).all()
 
 
 class ResponseLengthRewardModel:
@@ -71,7 +71,7 @@ class ResponseLengthRewardModel:
 
     def score(self, texts: list[str], device: str) -> torch.Tensor:
         return torch.tensor(
-            [[float(len(text.split("[RESPONSE]\n")[1]))] for text in texts]
+            [float(len(text.split("[RESPONSE]\n")[1])) for text in texts]
         )
 
 
@@ -85,8 +85,8 @@ def test_bradley_terry_preference_tensor_is_sigmoid_of_reward_differences():
     )
     rewards = np.array([1.0, 4.0, 2.0])
     expected = 1.0 / (1.0 + np.exp(rewards[None, :] - rewards[:, None]))
-    assert tensor.shape == (1, 3, 3)
-    assert np.allclose(tensor[0], expected)
+    assert tensor.shape == (3, 3)
+    assert np.allclose(tensor, expected)
 
 
 def test_win_rates_against_match_the_full_tensor_column():
@@ -95,11 +95,11 @@ def test_win_rates_against_match_the_full_tensor_column():
         tensor = pairwise_preference_tensor(model, "p", [*responses, "aaa"], "cpu")  # pyright: ignore[reportArgumentType]
         assert np.allclose(
             win_rates_against(model, "p", responses, "aaa", "cpu", batch_size=2),  # pyright: ignore[reportArgumentType]
-            tensor[:, :3, 3],
+            tensor[:3, 3],
         )
 
 
-def test_preferences_to_rewards_recovers_rewards_up_to_a_per_head_constant():
+def test_preferences_to_rewards_recovers_rewards_up_to_a_per_participant_constant():
     rewards = np.array([[1.0, 4.0, 2.0, -3.0], [0.5, 0.0, 6.0, 1.0]])
     recovered = preferences_to_rewards(rewards_to_preferences(rewards))
     assert recovered.shape == rewards.shape

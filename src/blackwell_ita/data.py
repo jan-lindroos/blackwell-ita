@@ -35,13 +35,12 @@ def assign_prompt_splits(
 
 
 class Example(TypedDict):
-    """A preference pair with per-criterion targets and a validity mask."""
+    """A preference pair with the probability that the first response wins."""
 
     prompt: str
     first_response: str
     second_response: str
     target: torch.Tensor
-    mask: torch.Tensor
 
 
 class Batch(TypedDict):
@@ -51,33 +50,22 @@ class Batch(TypedDict):
     first_response: list[str]
     second_response: list[str]
     target: torch.Tensor
-    mask: torch.Tensor
 
 
 class PreferencePairDataset(Dataset):
     """Preference pairs from a dataframe, optionally augmented by order swaps."""
 
-    def __init__(
-        self,
-        pairs: pd.DataFrame,
-        criteria: list[str],
-        augment_presentation_order: bool,
-    ) -> None:
-        """Build examples, masking missing targets and optionally swapping order."""
+    def __init__(self, pairs: pd.DataFrame, augment_presentation_order: bool) -> None:
+        """Build examples from the ``preference`` column, optionally swapping order."""
         self.examples: list[Example] = []
         for _, pair_row in pairs.iterrows():
-            targets = torch.tensor(
-                [pair_row[criterion] for criterion in criteria], dtype=torch.float32
-            )
-            mask = torch.isfinite(targets).float()
-            targets = torch.nan_to_num(targets)
+            target = torch.tensor(pair_row["preference"], dtype=torch.float32)
             self.examples.append(
                 {  # pyright: ignore[reportArgumentType]
                     "prompt": pair_row["prompt"],
                     "first_response": pair_row["response_a"],
                     "second_response": pair_row["response_b"],
-                    "target": targets,
-                    "mask": mask,
+                    "target": target,
                 }
             )
             if augment_presentation_order:
@@ -86,8 +74,7 @@ class PreferencePairDataset(Dataset):
                         "prompt": pair_row["prompt"],
                         "first_response": pair_row["response_b"],
                         "second_response": pair_row["response_a"],
-                        "target": (1.0 - targets) * mask,
-                        "mask": mask,
+                        "target": 1.0 - target,
                     }
                 )
 
@@ -187,29 +174,14 @@ def evaluation_loader(
     )
 
 
-def split_datasets(
-    pairs: pd.DataFrame, criteria: list[str]
-) -> dict[str, PreferencePairDataset]:
+def split_datasets(pairs: pd.DataFrame) -> dict[str, PreferencePairDataset]:
     """One dataset per split, only train order-swap augmented."""
     split_names = set(pairs["split"])
     assert split_names == set(SPLIT_FRACTIONS), split_names
     return {
         split_name: PreferencePairDataset(
             pairs[pairs["split"] == split_name],  # pyright: ignore[reportArgumentType]
-            criteria,
             augment_presentation_order=split_name == "train",
         )
         for split_name in SPLIT_FRACTIONS
     }
-
-
-def split_summary(pairs: pd.DataFrame, group_column: str = "prompt") -> pd.DataFrame:
-    """Group and pair counts per split."""
-    return (
-        pairs.groupby("split")
-        .agg(groups=(group_column, "nunique"), pairs=(group_column, "size"))
-        .assign(
-            group_fraction=lambda summary: summary["groups"] / summary["groups"].sum()
-        )
-        .reindex(list(SPLIT_FRACTIONS))
-    )

@@ -76,51 +76,35 @@ def evaluate(
     model: RewardModel,
     data_loader: Iterable[Batch],
     device: str,
-) -> tuple[float, pd.DataFrame]:
-    """Pooled masked loss and per-criterion loss and decisive-pair accuracy.
+) -> dict[str, float]:
+    """Mean loss and decisive-pair accuracy, with the decisive pair count.
 
-    A pair is decisive for a criterion when its labelled target is at most
-    0.25 or at least 0.75. Accuracy thresholds the logit at zero.
+    A pair is decisive when its labelled target is at most 0.25 or at least
+    0.75. Accuracy thresholds the logit at zero.
     """
     model.eval()
-    logit_batches, target_batches, mask_batches = [], [], []
+    logit_batches, target_batches = [], []
     with torch.no_grad():
         for batch in data_loader:
             logit_batches.append(model.batch_logits(batch, device).cpu())
             target_batches.append(batch["target"])
-            mask_batches.append(batch["mask"])
     logits = torch.cat(logit_batches)
     targets = torch.cat(target_batches)
-    mask = torch.cat(mask_batches).bool()
-    losses = torch.nn.functional.binary_cross_entropy_with_logits(
-        logits, targets, reduction="none"
-    )
-    decisive = mask & ((targets <= 0.25) | (targets >= 0.75))
+    decisive = (targets <= 0.25) | (targets >= 0.75)
     correct = (logits > 0) == (targets > 0.5)
-    criterion_metrics = pd.DataFrame(
-        [
-            {
-                "criterion": criterion,
-                "loss": losses[:, index][mask[:, index]].mean().item(),
-                "decisive_accuracy": correct[:, index][decisive[:, index]]
-                .float()
-                .mean()
-                .item(),
-                "decisive_count": int(decisive[:, index].sum().item()),
-            }
-            for index, criterion in enumerate(model.criteria)
-        ]
-    )
-    return losses[mask].mean().item(), criterion_metrics
+    return {
+        "loss": torch.nn.functional.binary_cross_entropy_with_logits(
+            logits, targets
+        ).item(),
+        "decisive_accuracy": correct[decisive].float().mean().item(),
+        "decisive_count": int(decisive.sum().item()),
+    }
 
 
-def logged_metrics(
-    split_name: str, pooled_loss: float, criterion_metrics: pd.DataFrame
-) -> dict[str, float]:
-    """Flatten evaluation results into wandb keys under ``split_name/``."""
-    return {f"{split_name}/loss": pooled_loss} | {
-        f"{split_name}/{row.criterion}_{metric_name}": getattr(row, metric_name)  # pyright: ignore[reportAttributeAccessIssue]
-        for row in criterion_metrics.itertuples()
+def logged_metrics(split_name: str, metrics: dict[str, float]) -> dict[str, float]:
+    """Loss and decisive accuracy as wandb keys under ``split_name/``."""
+    return {
+        f"{split_name}/{metric_name}": metrics[metric_name]
         for metric_name in ("loss", "decisive_accuracy")
     }
 
@@ -142,7 +126,7 @@ def train_until_no_improvement(
     max_steps: int | None = None,
 ) -> float:
     """Train in rounds, validating after each, until ``patience`` rounds pass
-    without a new best validation decisive accuracy, pooled over criteria, or
+    without a new best validation decisive accuracy, or
     ``max_steps`` steps are taken. Restores the best trainable weights and
     returns the best accuracy.
 
@@ -210,19 +194,12 @@ def train_until_no_improvement(
             )
         # Free the gradients before validation: on a 4B fp32 model they are 15 GiB
         optimizer.zero_grad(set_to_none=True)
-        validation_loss, validation_criterion_metrics = evaluate(
-            model, validation_loader, device
-        )
+        validation_metrics = evaluate(model, validation_loader, device)
         log_metrics(
-            {"step": step}
-            | logged_metrics(
-                "early_stopping", validation_loss, validation_criterion_metrics
-            )
+            {"step": step} | logged_metrics("early_stopping", validation_metrics)
         )
-        validation_accuracy = (
-            validation_criterion_metrics["decisive_accuracy"]
-            * validation_criterion_metrics["decisive_count"]
-        ).sum() / validation_criterion_metrics["decisive_count"].sum()
+        validation_loss = validation_metrics["loss"]
+        validation_accuracy = validation_metrics["decisive_accuracy"]
         if (
             math.isfinite(validation_loss)
             and validation_accuracy > best_validation_accuracy
@@ -262,7 +239,6 @@ def cpu_copy(parameters: Mapping[str, torch.Tensor]) -> dict[str, torch.Tensor]:
 def train_reward_model(
     configuration: RewardModelConfiguration,
     pairs: pd.DataFrame,
-    criteria: list[str],
     device: str,
     log_metrics: Callable[[dict], None],
     saved_state: dict | None = None,
@@ -273,7 +249,7 @@ def train_reward_model(
     Returns the model on the CPU and its validation and test metrics.
     """
     torch.manual_seed(configuration.seed)
-    datasets_by_split = split_datasets(pairs, criteria)
+    datasets_by_split = split_datasets(pairs)
     evaluation_loaders = {
         split_name: evaluation_loader(
             datasets_by_split[split_name], configuration.batch_size
@@ -295,7 +271,6 @@ def train_reward_model(
     )
     model = REWARD_MODEL_CLASSES[configuration.model_type](
         configuration.encoder_name,
-        criteria,
         configuration.max_tokens,
         configuration.lora_rank,
         configuration.gradient_checkpointing,
@@ -321,25 +296,18 @@ def train_reward_model(
     )
     split_metrics = []
     for split_name, split_loader in evaluation_loaders.items():
-        pooled_loss, criterion_metrics = evaluate(model, split_loader, device)
-        log_metrics(
-            logged_metrics(f"final_{split_name}", pooled_loss, criterion_metrics)
-        )
-        split_metrics.append(
-            criterion_metrics.assign(
-                split=split_name, pooled_loss=pooled_loss, **asdict(configuration)
-            )
-        )
+        metrics = evaluate(model, split_loader, device)
+        log_metrics(logged_metrics(f"final_{split_name}", metrics))
+        split_metrics.append({"split": split_name} | metrics | asdict(configuration))
     model.to("cpu")
     if device.startswith("cuda"):
         torch.cuda.empty_cache()
-    return model, pd.concat(split_metrics, ignore_index=True)
+    return model, pd.DataFrame(split_metrics)
 
 
 def ensure_trained(
     configuration: RewardModelConfiguration,
     pairs: pd.DataFrame,
-    criteria: list[str],
     prefix: str,
     device: str,
 ) -> pd.DataFrame:
@@ -391,7 +359,6 @@ def ensure_trained(
         trained_model, trained_metrics = train_reward_model(
             configuration,
             pairs,
-            criteria,
             device,
             wandb_run.log,
             saved_state=saved_state,

@@ -23,16 +23,6 @@ def last_token_indices(attention_mask: torch.Tensor) -> torch.Tensor:
     return (attention_mask * positions).argmax(dim=1)
 
 
-def masked_binary_cross_entropy(
-    logits: torch.Tensor, targets: torch.Tensor, mask: torch.Tensor
-) -> torch.Tensor:
-    """Mean binary cross-entropy over the unmasked criterion entries."""
-    losses = torch.nn.functional.binary_cross_entropy_with_logits(
-        logits, targets, reduction="none"
-    )
-    return (losses * mask).sum() / mask.sum()
-
-
 def pairwise_text(prompt: str, first_response: str, second_response: str) -> str:
     """Format a prompt with both responses for joint pairwise scoring."""
     return (
@@ -78,8 +68,8 @@ def pointwise_text(prompt: str, response: str) -> str:
     return f"{prompt}\n\n[RESPONSE]\n{response}"
 
 
-class MultiHeadEncoder(torch.nn.Module):
-    """Pretrained decoder with a linear head giving one logit per criterion.
+class ScalarHeadEncoder(torch.nn.Module):
+    """Pretrained decoder with a linear head giving one logit per input.
 
     Without ``lora_rank`` every parameter trains and stays fp32 (AdamW at lr
     around 1e-5 underflows pure bf16 weights). With it the backbone is frozen
@@ -89,7 +79,6 @@ class MultiHeadEncoder(torch.nn.Module):
     def __init__(
         self,
         encoder_name: str,
-        head_count: int,
         lora_rank: int | None,
         gradient_checkpointing: bool,
     ) -> None:
@@ -116,7 +105,7 @@ class MultiHeadEncoder(torch.nn.Module):
                     target_modules=LORA_TARGET_MODULES,
                 ),
             )
-        self.head = torch.nn.Linear(self.encoder.config.hidden_size, head_count)
+        self.head = torch.nn.Linear(self.encoder.config.hidden_size, 1)
 
     def forward(self, tokenized: dict[str, torch.Tensor]) -> torch.Tensor:
         """Score tokenized inputs from the last non-padding token's hidden state."""
@@ -126,18 +115,17 @@ class MultiHeadEncoder(torch.nn.Module):
             torch.arange(hidden_states.size(0), device=hidden_states.device),
             last_indices,
         ]
-        return self.head(pooled_states.to(self.head.weight.dtype)).float()
+        return self.head(pooled_states.to(self.head.weight.dtype)).squeeze(-1).float()
 
 
 class RewardModel(torch.nn.Module):
-    """Multi-head encoder with its tokenizer and truncation limit."""
+    """Scalar-head encoder with its tokenizer and truncation limit."""
 
     model_type: str
 
     def __init__(
         self,
         encoder_name: str,
-        criteria: list[str],
         max_tokens: int,
         lora_rank: int | None,
         gradient_checkpointing: bool = True,
@@ -145,7 +133,6 @@ class RewardModel(torch.nn.Module):
         """Build the encoder and load the tokenizer."""
         super().__init__()
         self.encoder_name = encoder_name
-        self.criteria = criteria
         self.max_tokens = max_tokens
         self.lora_rank = lora_rank
         self.tokenizer = AutoTokenizer.from_pretrained(encoder_name)
@@ -159,12 +146,10 @@ class RewardModel(torch.nn.Module):
         self.text_prefix = (
             bos_token if bos_token is not None and not adds_bos_token else ""
         )
-        self.scorer = MultiHeadEncoder(
-            encoder_name, len(criteria), lora_rank, gradient_checkpointing
-        )
+        self.scorer = ScalarHeadEncoder(encoder_name, lora_rank, gradient_checkpointing)
 
     def score(self, texts: list[str], device: str) -> torch.Tensor:
-        """Tokenize texts and return per-criterion logits."""
+        """Tokenize texts and return one logit per text."""
         tokenized = self.tokenizer(
             [self.text_prefix + text for text in texts],
             truncation=True,
@@ -179,15 +164,13 @@ class RewardModel(torch.nn.Module):
         return self.scorer(inputs)
 
     def batch_logits(self, batch: Batch, device: str) -> torch.Tensor:
-        """Per-criterion logits that the first response beats the second."""
+        """Logits that the first response beats the second, one per pair."""
         raise NotImplementedError
 
     def compute_loss(self, batch: Batch, device: str) -> torch.Tensor:
-        """Masked binary cross-entropy between the batch logits and targets."""
-        return masked_binary_cross_entropy(
-            self.batch_logits(batch, device),
-            batch["target"].to(device),
-            batch["mask"].to(device),
+        """Binary cross-entropy between the batch logits and targets."""
+        return torch.nn.functional.binary_cross_entropy_with_logits(
+            self.batch_logits(batch, device), batch["target"].to(device)
         )
 
 
@@ -218,7 +201,7 @@ class BradleyTerryRewardModel(RewardModel):
     model_type = "bradley_terry"
 
     def batch_logits(self, batch: Batch, device: str) -> torch.Tensor:
-        """Pointwise reward difference per criterion, one forward per side."""
+        """Pointwise reward difference, one forward per side."""
         first_rewards = self.score(
             [
                 pointwise_text(prompt, response)
@@ -261,7 +244,6 @@ def save_reward_model(model: RewardModel, path: Path) -> None:
         {
             "model_type": model.model_type,
             "encoder_name": model.encoder_name,
-            "criteria": model.criteria,
             "max_tokens": model.max_tokens,
             "lora_rank": model.lora_rank,
             "state_dict": {
@@ -278,7 +260,6 @@ def load_reward_model(path: Path, device: str) -> RewardModel:
     checkpoint = torch.load(path, map_location="cpu", weights_only=True)
     model = REWARD_MODEL_CLASSES[checkpoint["model_type"]](
         checkpoint["encoder_name"],
-        checkpoint["criteria"],
         checkpoint["max_tokens"],
         checkpoint["lora_rank"],
     )

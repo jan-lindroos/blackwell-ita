@@ -30,16 +30,16 @@ def skew_symmetric(
     return matrix
 
 
-def random_preference_tensor(seed: int, head_count: int, size: int) -> np.ndarray:
+def random_preference_tensor(seed: int, group_count: int, size: int) -> np.ndarray:
     upper = np.triu(
-        np.random.default_rng(seed).uniform(size=(head_count, size, size)), 1
+        np.random.default_rng(seed).uniform(size=(group_count, size, size)), 1
     )
     lower = np.transpose(np.triu(1.0 - upper, 1), (0, 2, 1))
     return upper + lower + 0.5 * np.eye(size)
 
 
 def column_values(policy: np.ndarray, preference_tensor: np.ndarray) -> np.ndarray:
-    """Per-head win rates of ``policy`` against each pure opponent, (head, opponent)."""
+    """Per-group win rates of ``policy`` against each pure opponent, (group, opponent)."""
     return np.einsum("i,kij->kj", policy, preference_tensor)
 
 
@@ -70,7 +70,7 @@ def test_von_neumann_winner_picks_a_condorcet_winner():
 
 
 def test_blackwell_protects_the_minority_head_that_averaging_overrides():
-    # Two heads prefer candidate 0 strongly, the third hates it; candidate 1
+    # Two groups prefer candidate 0 strongly, the third hates it; candidate 1
     # is everyone's acceptable compromise
     majority = skew_symmetric({(0, 1): 0.9, (0, 2): 0.9, (1, 2): 0.9}, 3)
     minority = skew_symmetric({(0, 1): 0.0, (0, 2): 0.0, (1, 2): 0.9}, 3)
@@ -111,11 +111,11 @@ def test_paired_bootstrap_interval_brackets_the_mean():
 
 
 def test_nash_shortfall_matches_closed_forms():
-    # One head: the plain shortfall below the threshold
+    # One group: the plain shortfall below the threshold
     assert nash_shortfall(np.array([[0.2, 0.5, 0.9]]), 0.5) == pytest.approx(
         [0.3, 0.0, 0.0]
     )
-    # Two heads: the root of (a + t)(b + t) = c^2
+    # Two groups: the root of (a + t)(b + t) = c^2
     a, b, c = 0.1, 0.6, 0.5
     root = (-(a + b) + np.sqrt((a - b) ** 2 + 4 * c**2)) / 2
     assert nash_shortfall(np.array([[a], [b]]), c) == pytest.approx([root])
@@ -161,12 +161,12 @@ def test_nash_target_winner_with_identical_heads_is_the_von_neumann_winner():
 
 
 @pytest.mark.parametrize(
-    ("seed", "head_count", "size"), [(0, 2, 3), (1, 3, 5), (2, 4, 8), (3, 4, 16)]
+    ("seed", "group_count", "size"), [(0, 2, 3), (1, 3, 5), (2, 4, 8), (3, 4, 16)]
 )
 def test_nash_target_winner_beats_every_other_policy_on_its_objective(
-    seed, head_count, size
+    seed, group_count, size
 ):
-    preference_tensor = random_preference_tensor(seed, head_count, size)
+    preference_tensor = random_preference_tensor(seed, group_count, size)
     policy = nash_target_winner(preference_tensor)
     assert (policy >= 0).all()
     assert policy.sum() == pytest.approx(1.0)
@@ -276,7 +276,7 @@ def reference_geometric_mean(
 
 
 def nash_welfare_floor(policy: np.ndarray, preference_tensor: np.ndarray) -> float:
-    """The worst pure opponent's geometric mean of head win rates."""
+    """The worst pure opponent's geometric mean of group win rates."""
     return float(
         np.exp(np.log(column_values(policy, preference_tensor)).mean(axis=0)).min()
     )
@@ -319,19 +319,19 @@ def budgeted_nash_value(
     policy: np.ndarray, preference_tensor: np.ndarray, error_budget: float
 ) -> float:
     """The paper's robust objective by its primal column problems, uniform reference weights."""
-    head_count, size, _ = preference_tensor.shape
+    group_count, size, _ = preference_tensor.shape
     worst = np.inf
     for opponent in range(size):
         others = [candidate for candidate in range(size) if candidate != opponent]
         floors = []
-        for head in range(head_count):
+        for group in range(group_count):
             moved = cp.Variable(size - 1)
             problem = cp.Problem(
                 cp.Minimize(policy[others] @ moved),
                 [
                     moved >= 0,
                     moved <= 1,
-                    cp.sum_squares(moved - preference_tensor[head, others, opponent])
+                    cp.sum_squares(moved - preference_tensor[group, others, opponent])
                     * 2
                     / size**2
                     <= 2.25 * error_budget**2,
@@ -339,7 +339,7 @@ def budgeted_nash_value(
             )
             problem.solve(solver=cp.CLARABEL)
             floors.append(policy[opponent] / 2 + float(problem.value))  # pyright: ignore[reportArgumentType]
-        worst = min(worst, float(np.prod(floors) ** (1 / head_count)))
+        worst = min(worst, float(np.prod(floors) ** (1 / group_count)))
     return worst
 
 

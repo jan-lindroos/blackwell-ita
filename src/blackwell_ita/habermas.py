@@ -24,7 +24,6 @@ COMPARISON_COLUMNS = {
     "candidates.text": "statements",
     "rankings.numerical_ranks": "ranks",
 }
-HABERMAS_CRITERIA = ["preference"]
 HABERMAS_PREFIX = "habermas-gold"
 # The selecting proxies keep their checkpoints and runs apart from the gold's
 SELECTOR_PREFIX = "habermas-selector"
@@ -494,7 +493,7 @@ def participant_preference_tensor(
                 statements,
                 device,
                 scored_pairs=None if scored_pairs is None else scored_pairs[position],
-            )[0]
+            )
             for position, opinion in enumerate(opinions)
         ]
     )
@@ -513,7 +512,7 @@ def participant_winner_rates(
         [
             win_rates_against(
                 model, habermas_prompt(question, opinion), statements, winner, device
-            )[0]
+            )
             for opinion in opinions
         ]
     )

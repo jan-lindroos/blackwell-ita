@@ -17,8 +17,6 @@ from blackwell_ita.training import (
 class ScriptedModel(torch.nn.Module):
     """Validation accuracies follow a script; the weight counts training steps."""
 
-    criteria = ("x", "y")
-
     def __init__(self, validation_accuracies: list[float]) -> None:
         super().__init__()
         self.weight = torch.nn.Parameter(torch.zeros(()))
@@ -37,11 +35,11 @@ class ScriptedModel(torch.nn.Module):
         signs = torch.tensor(
             [1.0] * correct_count + [-1.0] * (len(batch["target"]) - correct_count)
         )
-        return signs[:, None].expand_as(batch["target"])
+        return signs
 
 
 def validation_batch() -> dict:
-    return {"target": torch.ones(10, 2), "mask": torch.ones(10, 2)}
+    return {"target": torch.ones(10)}
 
 
 def tiny_train_dataset() -> PreferencePairDataset:
@@ -50,10 +48,10 @@ def tiny_train_dataset() -> PreferencePairDataset:
             "prompt": ["p", "longer prompt", "q"],
             "response_a": ["a", "b", "c"],
             "response_b": ["d", "e", "f"],
-            "x": [1.0, 0.0, 0.5],
+            "preference": [1.0, 0.0, 0.5],
         }
     )
-    return PreferencePairDataset(pairs, ["x"], augment_presentation_order=False)
+    return PreferencePairDataset(pairs, augment_presentation_order=False)
 
 
 def run_training(model: ScriptedModel, **overrides) -> float:
@@ -134,49 +132,38 @@ def test_resuming_from_saved_state_matches_an_uninterrupted_run():
 
 
 class FixedLogitModel(torch.nn.Module):
-    criteria = ("x", "y")
-
     def batch_logits(self, batch, device):
-        return torch.tensor([[2.0, 1.0], [-3.0, 1.0], [1.0, 1.0]])
+        return torch.tensor([2.0, -3.0, 1.0, 1.0, -1.0])
 
 
-def test_evaluate_masks_and_counts_only_decisive_pairs():
-    batch = {
-        "target": torch.tensor([[1.0, 0.25], [0.0, 0.5], [0.75, 0.0]]),
-        "mask": torch.tensor([[1.0, 1.0], [1.0, 1.0], [1.0, 0.0]]),
-    }
-    pooled_loss, criterion_metrics = evaluate(
+def test_evaluate_counts_only_decisive_pairs():
+    batch = {"target": torch.tensor([1.0, 0.0, 0.5, 0.25, 0.75])}
+    metrics = evaluate(
         FixedLogitModel(),  # pyright: ignore[reportArgumentType]
         [batch],  # pyright: ignore[reportArgumentType]
         "cpu",
     )
-    metrics_by_criterion = criterion_metrics.set_index("criterion")
-    assert metrics_by_criterion.loc["x", "decisive_count"] == 3
-    assert metrics_by_criterion.loc["x", "decisive_accuracy"] == 1.0
-    # y: pair 2 is tied and pair 3 is masked, leaving pair 1, predicted wrong
-    assert metrics_by_criterion.loc["y", "decisive_count"] == 1
-    assert metrics_by_criterion.loc["y", "decisive_accuracy"] == 0.0
-    assert pooled_loss == pytest.approx(
+    # The tie is not decisive; of the other four, the last two are predicted wrong
+    assert metrics["decisive_count"] == 4
+    assert metrics["decisive_accuracy"] == 0.5
+    assert metrics["loss"] == pytest.approx(
         torch.nn.functional.binary_cross_entropy_with_logits(
-            torch.tensor([2.0, 1.0, -3.0, 1.0, 1.0]),
-            torch.tensor([1.0, 0.25, 0.0, 0.5, 0.75]),
+            torch.tensor([2.0, -3.0, 1.0, 1.0, -1.0]),
+            torch.tensor([1.0, 0.0, 0.5, 0.25, 0.75]),
         ).item()
     )
 
 
-def test_logged_metrics_flattens_per_criterion_results():
-    criterion_metrics = pd.DataFrame(
-        {"criterion": ["x"], "loss": [0.5], "decisive_accuracy": [0.8]}
-    )
-    assert logged_metrics("test", 0.4, criterion_metrics) == {
-        "test/loss": 0.4,
-        "test/x_loss": 0.5,
-        "test/x_decisive_accuracy": 0.8,
+def test_logged_metrics_keys_loss_and_accuracy_by_split():
+    metrics = {"loss": 0.5, "decisive_accuracy": 0.8, "decisive_count": 10}
+    assert logged_metrics("test", metrics) == {
+        "test/loss": 0.5,
+        "test/decisive_accuracy": 0.8,
     }
 
 
 def test_ensure_trained_skips_training_when_the_checkpoint_is_on_the_hub(monkeypatch):
-    saved_metrics = pd.DataFrame({"criterion": ["x"]})
+    saved_metrics = pd.DataFrame({"split": ["test"]})
     monkeypatch.setattr(training, "hub_file_exists", lambda *arguments: True)
     monkeypatch.setattr(
         training, "read_hub_dataframe", lambda *arguments: saved_metrics
@@ -187,7 +174,7 @@ def test_ensure_trained_skips_training_when_the_checkpoint_is_on_the_hub(monkeyp
 
     monkeypatch.setattr(training, "train_reward_model", fail_training)
     assert training.ensure_trained(
-        GOLD_CONFIGURATION, pd.DataFrame(), ["x"], "prefix", "cpu"
+        GOLD_CONFIGURATION, pd.DataFrame(), "prefix", "cpu"
     ).equals(saved_metrics)
 
 

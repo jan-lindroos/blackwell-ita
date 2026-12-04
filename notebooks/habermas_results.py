@@ -28,9 +28,7 @@ with app.setup:
         model_error,
         paired_gaps,
         pool_size_results,
-        selection_policies,
         targeting_results,
-        welfare_optima,
     )
     from blackwell_ita.habermas import (
         GOLD_CONFIGURATION,
@@ -38,13 +36,6 @@ with app.setup:
         PROXY_CONFIGURATIONS,
         WHOLE_GROUP,
         complete_groups,
-    )
-    from blackwell_ita.habermas_views import (
-        LEVEL_LABELS,
-        MODEL_LABELS,
-        explorer_controls,
-        question_view,
-        welfare_row_chart,
     )
     from blackwell_ita.hub import (
         ARTIFACTS_REPOSITORY,
@@ -154,7 +145,7 @@ def _(evaluation_groups, gold_tensors, proxy_tensors):
     proxy_quality = pd.DataFrame(
         [
             {
-                "proxy": MODEL_LABELS[proxy_name],
+                "proxy": proxy_name,
                 "question_id": question_id,
                 "model_error": model_error(
                     tensors[question_id], gold_tensors[question_id]
@@ -257,8 +248,10 @@ def _(
     )
     mo.vstack(
         [
-            mo.md(f"## Pool size, {MODEL_LABELS[grid_selector]} selecting"),
-            welfare_row_chart(pool_sizes, "pool_size", "Pool size"),
+            mo.md(f"## Pool size, {grid_selector} selecting"),
+            pool_sizes.groupby(["pool_size", "method"], sort=False)[
+                [f"{welfare}_welfare" for welfare in WELFARES]
+            ].mean(),
         ]
     )
     return
@@ -287,84 +280,13 @@ def _(
             bradley_terry[grid_selector],
         ),
     )
-    targeting = targeting.assign(level_label=targeting["level"].map(LEVEL_LABELS))  # pyright: ignore[reportArgumentType]
     mo.vstack(
         [
-            mo.md(f"## Candidate targeting, {MODEL_LABELS[grid_selector]} selecting"),
-            welfare_row_chart(
-                targeting,
-                "level_label",
-                "Candidate targeting",
-                [LEVEL_LABELS[level] for level in TARGETING_LEVELS],
-            ),
+            mo.md(f"## Candidate targeting, {grid_selector} selecting"),
+            targeting.groupby(["level", "method"], sort=False)[
+                [f"{welfare}_welfare" for welfare in WELFARES]
+            ].mean(),
         ]
-    )
-    return
-
-
-@app.cell
-def _(evaluation_groups, gold_tensors, proxy_tensors, results):
-    mo.stop(not proxy_tensors, mo.md("No proxy has scored these pools yet."))
-    proxy_errors = {
-        proxy_name: float(
-            pd.Series(
-                [
-                    model_error(tensors[question_id], gold_tensors[question_id]).max()
-                    for question_id in evaluation_groups["question_id"]
-                ]
-            ).mean()
-        )
-        for proxy_name, tensors in proxy_tensors.items()
-    }
-    proxy_results = results[results["selector"].isin(list(proxy_errors))]
-    proxy_results = proxy_results.assign(
-        model_error=proxy_results["selector"].map(proxy_errors)
-    )
-    mo.vstack(
-        [
-            mo.md("## Proxy quality"),
-            welfare_row_chart(
-                proxy_results, "model_error", "Proxy model error, worst participant"
-            ),
-        ]
-    )
-    return
-
-
-@app.cell
-def _(evaluation_groups, selector_tensors):
-    explorer_question, explorer_selector = explorer_controls(
-        evaluation_groups, list(selector_tensors)
-    )
-    mo.vstack([explorer_question, explorer_selector])
-    return explorer_question, explorer_selector
-
-
-@app.cell
-def _(
-    bradley_terry,
-    candidates,
-    evaluation_groups,
-    explorer_question,
-    explorer_selector,
-    gold_tensors,
-    selector_tensors,
-):
-    question_view(
-        evaluation_groups,
-        candidates,
-        selection_policies(
-            selector_tensors[explorer_selector.value][explorer_question.value],
-            bradley_terry[explorer_selector.value],
-            welfare_optima(gold_tensors[explorer_question.value])["nash"],
-            float(
-                model_error(
-                    selector_tensors[explorer_selector.value][explorer_question.value],
-                    gold_tensors[explorer_question.value],
-                ).max()
-            ),
-        ),
-        explorer_question.value,
     )
     return
 

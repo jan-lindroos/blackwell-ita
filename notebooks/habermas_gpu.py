@@ -22,14 +22,9 @@ with app.setup:
     import pandas as pd
     import torch
 
-    from blackwell_ita.data import (
-        PreferencePairDataset,
-        evaluation_loader,
-        split_summary,
-    )
+    from blackwell_ita.data import PreferencePairDataset, evaluation_loader
     from blackwell_ita.habermas import (
         GOLD_CONFIGURATION,
-        HABERMAS_CRITERIA,
         HABERMAS_PREFIX,
         PROXY_CONFIGURATIONS,
         SELECTOR_PREFIX,
@@ -106,7 +101,7 @@ def _():
         ARTIFACTS_REPOSITORY, "rankings.parquet", HABERMAS_PREFIX
     )
     human_pairs = habermas_pairs(rankings[rankings["split"] != "paper"])  # pyright: ignore[reportArgumentType]
-    split_summary(human_pairs, "question_id")
+    human_pairs.groupby("split")["question_id"].agg(["nunique", "size"])
     return human_pairs, rankings
 
 
@@ -121,9 +116,9 @@ def _(human_pairs):
         mo.md("The gold model is not on the hub yet."),
     )
     gold_metrics = ensure_trained(
-        GOLD_CONFIGURATION, human_pairs, HABERMAS_CRITERIA, HABERMAS_PREFIX, DEVICE
+        GOLD_CONFIGURATION, human_pairs, HABERMAS_PREFIX, DEVICE
     )
-    gold_metrics[["split", "decisive_accuracy", "decisive_count", "pooled_loss"]]
+    gold_metrics[["split", "decisive_accuracy", "decisive_count", "loss"]]
     return (gold_metrics,)
 
 
@@ -140,15 +135,14 @@ def _(gold_metrics, rankings):
         gold_model = load_trained(GOLD_CONFIGURATION, HABERMAS_PREFIX, DEVICE)
         paper_pairs = PreferencePairDataset(
             habermas_pairs(rankings[rankings["split"] == "paper"]),  # pyright: ignore[reportArgumentType]
-            HABERMAS_CRITERIA,
             augment_presentation_order=False,
         )
-        pooled_loss, criterion_metrics = evaluate(
+        metrics = evaluate(
             gold_model,
             evaluation_loader(paper_pairs, GOLD_CONFIGURATION.batch_size),
             DEVICE,
         )
-        return criterion_metrics.assign(split="paper", pooled_loss=pooled_loss)
+        return pd.DataFrame([{"split": "paper"} | metrics])
 
     # The paper questions stayed out of the gold's training and early stopping
     gold_paper_metrics = ensure_hub_dataframe(
@@ -160,7 +154,7 @@ def _(gold_metrics, rankings):
     if DEVICE == "cuda":
         torch.cuda.empty_cache()
     pd.concat([gold_metrics, gold_paper_metrics], ignore_index=True)[
-        ["split", "decisive_accuracy", "decisive_count", "pooled_loss"]
+        ["split", "decisive_accuracy", "decisive_count", "loss"]
     ]
     return
 
@@ -244,7 +238,6 @@ def _(candidates, gold_tensors, groups, pool_inputs):
             ensure_trained(
                 configuration,
                 proxy_pairs,
-                HABERMAS_CRITERIA,
                 SELECTOR_PREFIX,
                 DEVICE,
             )
@@ -253,7 +246,7 @@ def _(candidates, gold_tensors, groups, pool_inputs):
         ignore_index=True,
     )
     proxy_metrics.pivot_table(
-        index="split", columns="name", values=["decisive_accuracy", "pooled_loss"]
+        index="split", columns="name", values=["decisive_accuracy", "loss"]
     )
     return (trained_proxies,)
 

@@ -6,8 +6,6 @@ is the response space, the reference policy is uniform over it and every pure
 comparator is a pool candidate, so universal coverage is the pool size.
 """
 
-from collections.abc import Callable
-
 import numpy as np
 import pandas as pd
 
@@ -40,10 +38,6 @@ METHOD_TARGETS = {
     "scalarised_nash": "half_space",
     "blackwell_nash": "nash",
 }
-METHOD_WELFARES = {
-    method_name: TARGET_WELFARES[target]
-    for method_name, target in METHOD_TARGETS.items()
-} | {"robust_nash": "nash", "budgeted_nash": "nash"}
 # The method that targets each welfare. Nash uses the paper's direct programme, which needs no level
 WELFARE_METHODS = {
     "egalitarian": "blackwell",
@@ -52,10 +46,6 @@ WELFARE_METHODS = {
 }
 BASELINES = ["uniform", "max_mean_win_rate", "maximin", "best_of_n"]
 MAIN_METHODS = BASELINES + list(WELFARE_METHODS.values())
-TARGET_SELECTORS: dict[str, Callable[[np.ndarray], np.ndarray]] = {
-    "orthant": blackwell_winner,
-    "half_space": scalarised_nash,
-}
 
 
 def comparator_profiles(
@@ -234,141 +224,6 @@ def method_results(
 def model_error(selector_tensor: np.ndarray, gold_tensor: np.ndarray) -> np.ndarray:
     """Each group's root mean square error over uniformly drawn ordered pairs."""
     return np.sqrt(((selector_tensor - gold_tensor) ** 2).mean(axis=(1, 2)))
-
-
-def amplified_error(
-    gold_tensor: np.ndarray, selector_tensor: np.ndarray, factor: float
-) -> np.ndarray:
-    """The gold moved ``factor`` times the selector's deviation, kept a valid preference tensor."""
-    moved = np.clip(gold_tensor + factor * (selector_tensor - gold_tensor), 0.0, 1.0)
-    return (moved + 1.0 - moved.swapaxes(1, 2)) / 2
-
-
-def error_sweep(
-    groups: pd.DataFrame,
-    selector_tensors: dict[str, np.ndarray],
-    gold_tensors: dict[str, np.ndarray],
-    factors: list[float],
-    bradley_terry: bool = False,
-) -> pd.DataFrame:
-    """Whole-group method results at each error factor, with the worst group's model error."""
-    frames = []
-    for factor in factors:
-        amplified = {
-            question_id: amplified_error(
-                gold_tensors[question_id], selector_tensors[question_id], factor
-            )
-            for question_id in groups["question_id"]
-        }
-        errors = {
-            question_id: float(model_error(tensor, gold_tensors[question_id]).max())
-            for question_id, tensor in amplified.items()
-        }
-        group_count = next(iter(gold_tensors.values())).shape[0]
-        results = method_results(
-            groups,
-            amplified,
-            gold_tensors,
-            f"factor {factor:g}",
-            [tuple(range(group_count))],
-            bradley_terry,
-        )
-        frames.append(
-            results.assign(
-                factor=factor,
-                model_error=results["question_id"].map(errors),  # pyright: ignore[reportArgumentType]
-            )
-        )
-    return pd.concat(frames, ignore_index=True)
-
-
-def budget_sweep(
-    groups: pd.DataFrame,
-    selector_tensors: dict[str, np.ndarray],
-    gold_tensors: dict[str, np.ndarray],
-    budget_factors: list[float],
-) -> pd.DataFrame:
-    """Nash regret of the budgeted algorithm per instance, whole group, at each multiple of the true error."""
-    result_rows = []
-    for question_id in groups["question_id"]:
-        selector_tensor = selector_tensors[question_id]
-        gold_tensor = gold_tensors[question_id]
-        optimum = welfare_optima(gold_tensor)["nash"]
-        true_error = float(model_error(selector_tensor, gold_tensor).max())
-        for factor in budget_factors:
-            policy = budgeted_nash_winner(selector_tensor, factor * true_error)
-            result_rows.append(
-                {
-                    "question_id": question_id,
-                    "budget_factor": factor,
-                    "model_error": true_error,
-                    "nash_regret": optimum
-                    - robust_welfare(policy, gold_tensor)["nash"],
-                }
-            )
-    return pd.DataFrame(result_rows)
-
-
-def deployed_policy(
-    preference_tensor: np.ndarray,
-    pool_size: int,
-    draw_count: int,
-    select: Callable[[np.ndarray], np.ndarray],
-    random_generator: np.random.Generator,
-) -> np.ndarray:
-    """The average over pools of the selector's mixture, as a distribution over the candidates.
-
-    Each pool is ``pool_size`` candidates drawn with replacement from the
-    uniform reference policy.
-    """
-    candidate_count = preference_tensor.shape[1]
-    deployed = np.zeros(candidate_count)
-    for _ in range(draw_count):
-        drawn = random_generator.integers(candidate_count, size=pool_size)
-        np.add.at(deployed, drawn, select(preference_tensor[:, drawn][:, :, drawn]))
-    return deployed / draw_count
-
-
-def sampling_results(
-    groups: pd.DataFrame,
-    gold_tensors: dict[str, np.ndarray],
-    pool_sizes: list[int],
-    draw_count: int,
-    seed: int = 1810,
-) -> pd.DataFrame:
-    """Blackwell regret of the deployed policy per instance, pool size and target, the gold selecting.
-
-    With the gold selecting there is no model error, so the regret is the
-    sampling term alone. The Nash level is the gold optimum of the whole pool,
-    fixed before any pool is drawn.
-    """
-    random_generator = np.random.default_rng(seed)
-    result_rows = []
-    for question_id in groups["question_id"]:
-        gold_tensor = gold_tensors[question_id]
-        optima = welfare_optima(gold_tensor)
-        losses = optimal_losses(optima)
-        nash_level = optima["nash"]
-        selectors = TARGET_SELECTORS | {
-            "nash": lambda tensor, level=nash_level: nash_target_winner(tensor, level)
-        }
-        for pool_size in pool_sizes:
-            for target, select in selectors.items():
-                deployed = deployed_policy(
-                    gold_tensor, pool_size, draw_count, select, random_generator
-                )
-                result_rows.append(
-                    {
-                        "question_id": question_id,
-                        "pool_size": pool_size,
-                        "target": target,
-                        "regret": blackwell_loss(
-                            deployed, gold_tensor, target, optima["nash"]
-                        )
-                        - losses[target],
-                    }
-                )
-    return pd.DataFrame(result_rows)
 
 
 def kind_subsets(
