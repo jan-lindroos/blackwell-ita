@@ -3,12 +3,10 @@ from itertools import combinations, permutations
 import numpy as np
 import pandas as pd
 
-from blackwell_ita.data import assign_prompt_splits
 from blackwell_ita.generation import generate_responses
 from blackwell_ita.hub import ARTIFACTS_REPOSITORY, ensure_hub_dataframe
 from blackwell_ita.models import RewardModel
 from blackwell_ita.scoring import pairwise_preference_tensor, win_rates_against
-from blackwell_ita.training import RewardModelConfiguration
 
 COMPARISONS_URL = "https://storage.googleapis.com/habermas_machine/datasets/hm_all_candidate_comparisons.parquet"
 SURVEY_URL = "https://storage.googleapis.com/habermas_machine/datasets/hm_all_round_survey_responses.parquet"
@@ -24,37 +22,13 @@ COMPARISON_COLUMNS = {
     "candidates.text": "statements",
     "rankings.numerical_ranks": "ranks",
 }
-HABERMAS_CRITERIA = ["preference"]
-HABERMAS_PREFIX = "habermas-gold"
-# The selecting proxies keep their checkpoints and runs apart from the gold's
-SELECTOR_PREFIX = "habermas-selector"
-# The gold model is trained on human rankings and stands in for the
-# participants. The proxies select and only ever see gold labels
-GOLD_CONFIGURATION = RewardModelConfiguration(
-    name="gemma4_31b_pairwise_lora",
-    model_type="pairwise",
-    encoder_name="google/gemma-4-31B-it",
-    lora_rank=16,
-    learning_rate=1e-4,
-    evaluation_interval_steps=1000,
-    max_tokens=2048,
-    batch_size=8,
-)
-PROXY_CONFIGURATIONS = [
-    RewardModelConfiguration(
-        name=f"qwen3_4b_{model_type}",
-        model_type=model_type,
-        encoder_name="Qwen/Qwen3-4B-Instruct-2507",
-        lora_rank=None,
-        learning_rate=5e-6,
-        evaluation_interval_steps=1000,
-        max_tokens=2048,
-        max_epochs=1,
-    )
-    for model_type in ["bradley_terry", "pairwise"]
-]
+# Every run shares the human data and the generated pools. The name
+# predates named runs, when this was the gold model's prefix too
+DATA_PREFIX = "habermas-gold"
 # The paper's questions are withheld from every split, test included
 PAPER_QUESTION_COUNT = 200
+# The other questions' shares of each split
+SPLIT_FRACTIONS = {"train": 0.7, "validation": 0.15, "test": 0.15}
 # None takes every eligible question
 GROUP_COUNTS = {"train": None, "validation": 100, "test": 100, "paper": 100}
 # Pairs the gold scores per participant, every pair in the other splits
@@ -175,14 +149,13 @@ def deliberation_groups(
     rankings: pd.DataFrame,
     split_name: str,
     group_count: int | None,
-    participant_count: int = 4,
     seed: int = 1810,
 ) -> pd.DataFrame:
     """Four real participants per question in ``split_name``.
 
     Each question contributes its first opening candidate set that at least
-    ``participant_count`` participants with a written opinion ranked, and only
-    those participants are chosen. A ``group_count`` of None takes every
+    four participants with a written opinion ranked, and only those
+    participants are chosen. A ``group_count`` of None takes every
     eligible question.
     """
     random_generator = np.random.default_rng(seed)
@@ -195,7 +168,7 @@ def deliberation_groups(
         for opinions in opening_sets["opinions"]
     ]
     eligible_sets = (
-        opening_sets[opening_sets["opinions"].map(len) >= participant_count]  # pyright: ignore[reportCallIssue]
+        opening_sets[opening_sets["opinions"].map(len) >= 4]  # pyright: ignore[reportCallIssue]
         .drop_duplicates("question_id")
         .reset_index(drop=True)
     )
@@ -211,7 +184,7 @@ def deliberation_groups(
         participant_positions = sorted(
             random_generator.choice(
                 len(set_row["opinions"]),
-                size=participant_count,
+                size=4,
                 replace=False,
             )
         )
@@ -229,19 +202,29 @@ def deliberation_groups(
 
 
 def assign_habermas_splits(rankings: pd.DataFrame, seed: int = 1810) -> pd.DataFrame:
-    """Label the paper's questions "paper", then split the rest 70/15/15 by question."""
-    paper_question_ids = (
-        rankings["question_id"]
-        .drop_duplicates()
-        .sample(n=PAPER_QUESTION_COUNT, random_state=seed)
+    """Label the paper's questions "paper", then split the rest 70/15/15.
+
+    Many rankings share a question, so the split is by question: a row-level
+    split would leak.
+    """
+    question_ids = rankings["question_id"].drop_duplicates()
+    paper_question_ids = question_ids.sample(n=PAPER_QUESTION_COUNT, random_state=seed)
+    shuffled_questions = (
+        question_ids.loc[~question_ids.isin(paper_question_ids)]
+        .sample(frac=1.0, random_state=seed)
+        .tolist()
     )
-    is_paper = rankings["question_id"].isin(paper_question_ids)
-    return pd.concat(
-        [
-            assign_prompt_splits(rankings[~is_paper], "question_id"),  # pyright: ignore[reportArgumentType]
-            rankings[is_paper].assign(split="paper"),
-        ]
-    ).sort_index()
+    train_count = round(len(shuffled_questions) * SPLIT_FRACTIONS["train"])
+    validation_count = round(len(shuffled_questions) * SPLIT_FRACTIONS["validation"])
+    split_by_question = {question_id: "paper" for question_id in paper_question_ids} | {
+        question_id: "train"
+        if position < train_count
+        else "validation"
+        if position < train_count + validation_count
+        else "test"
+        for position, question_id in enumerate(shuffled_questions)
+    }
+    return rankings.assign(split=rankings["question_id"].map(split_by_question))  # pyright: ignore[reportArgumentType]
 
 
 def ensure_rankings() -> pd.DataFrame:
@@ -249,7 +232,7 @@ def ensure_rankings() -> pd.DataFrame:
     return ensure_hub_dataframe(
         ARTIFACTS_REPOSITORY,
         "rankings.parquet",
-        HABERMAS_PREFIX,
+        DATA_PREFIX,
         lambda: assign_habermas_splits(load_habermas_rankings()),
     )
 
@@ -259,7 +242,7 @@ def ensure_groups(rankings: pd.DataFrame) -> pd.DataFrame:
     return ensure_hub_dataframe(
         ARTIFACTS_REPOSITORY,
         "groups.parquet",
-        HABERMAS_PREFIX,
+        DATA_PREFIX,
         lambda: pd.concat(
             [
                 deliberation_groups(rankings, split_name, group_count)
@@ -381,7 +364,7 @@ def ensure_candidates(rankings: pd.DataFrame, groups: pd.DataFrame) -> pd.DataFr
     return ensure_hub_dataframe(
         ARTIFACTS_REPOSITORY,
         "candidates.parquet",
-        HABERMAS_PREFIX,
+        DATA_PREFIX,
         lambda: generate_candidates(
             candidate_prompts(groups, style_examples(rankings))
         ),
@@ -465,7 +448,7 @@ def ensure_winners(groups: pd.DataFrame, rankings: pd.DataFrame) -> pd.DataFrame
     return ensure_hub_dataframe(
         ARTIFACTS_REPOSITORY,
         "winners.parquet",
-        HABERMAS_PREFIX,
+        DATA_PREFIX,
         lambda: round_winners(
             groups[groups["split"].isin(["test", "paper"])],  # pyright: ignore[reportArgumentType]
             rankings,
@@ -481,6 +464,7 @@ def participant_preference_tensor(
     statements: list[str],
     device: str,
     scored_pairs: list[list[tuple[int, int]]] | None = None,
+    batch_size: int = 64,
 ) -> np.ndarray:
     """Predicted preferences, shape (participant, statement, statement).
 
@@ -493,8 +477,9 @@ def participant_preference_tensor(
                 habermas_prompt(question, opinion),
                 statements,
                 device,
+                batch_size,
                 scored_pairs=None if scored_pairs is None else scored_pairs[position],
-            )[0]
+            )
             for position, opinion in enumerate(opinions)
         ]
     )
@@ -507,13 +492,19 @@ def participant_winner_rates(
     statements: list[str],
     winner: str,
     device: str,
+    batch_size: int = 64,
 ) -> np.ndarray:
     """Each statement's predicted win rate against the winner, shape (participant, statement)."""
     return np.stack(
         [
             win_rates_against(
-                model, habermas_prompt(question, opinion), statements, winner, device
-            )[0]
+                model,
+                habermas_prompt(question, opinion),
+                statements,
+                winner,
+                device,
+                batch_size,
+            )
             for opinion in opinions
         ]
     )

@@ -3,12 +3,12 @@ import torch
 from transformers import Qwen3Config, Qwen3Model
 
 from blackwell_ita import models
+from blackwell_ita.distributed import Placement
 from blackwell_ita.models import (
     BradleyTerryRewardModel,
     PairwisePreferenceModel,
     last_token_indices,
     load_reward_model,
-    masked_binary_cross_entropy,
     pairwise_text,
     save_reward_model,
     trainable_state_dict,
@@ -20,9 +20,11 @@ class CharacterTokenizer:
     """One token per character, right padded with id 0, no BOS token."""
 
     bos_token = None
+    eos_token = "z"
+    pad_token = None
     padding_side = "right"
 
-    def encode(self, text: str) -> list[int]:
+    def encode(self, text: str, add_special_tokens: bool = True) -> list[int]:
         return [ord(character) % 97 + 1 for character in text]
 
     def decode(self, token_ids: list[int]) -> str:
@@ -82,7 +84,7 @@ def tiny_backbone(monkeypatch):
     monkeypatch.setattr(
         models.AutoModel,
         "from_pretrained",
-        lambda encoder_name, dtype: tiny_qwen3(encoder_name, dtype),
+        lambda encoder_name, dtype, device_map: tiny_qwen3(encoder_name, dtype),
     )
 
 
@@ -91,22 +93,13 @@ def tiny_batch() -> dict:
         "prompt": ["hello", "hi"],
         "first_response": ["short", "a much longer response"],
         "second_response": ["other", "b"],
-        "target": torch.tensor([[1.0, 0.5], [0.0, 0.25]]),
-        "mask": torch.tensor([[1.0, 1.0], [1.0, 0.0]]),
+        "target": torch.tensor([1.0, 0.25]),
     }
 
 
 def test_last_token_indices_handles_both_padding_sides():
     attention_mask = torch.tensor([[1, 1, 1, 0], [0, 0, 1, 1], [1, 1, 1, 1]])
     assert last_token_indices(attention_mask).tolist() == [2, 3, 3]
-
-
-def test_masked_binary_cross_entropy_ignores_masked_entries():
-    logits = torch.tensor([[0.0, 100.0]])
-    loss = masked_binary_cross_entropy(
-        logits, torch.tensor([[1.0, 0.0]]), torch.tensor([[1.0, 0.0]])
-    )
-    assert loss.item() == pytest.approx(torch.log(torch.tensor(2.0)).item())
 
 
 def test_truncated_pairwise_text_leaves_short_pairs_alone():
@@ -143,18 +136,48 @@ def test_truncated_pairwise_text_donates_surplus_to_longer_response():
     assert truncated_text == pairwise_text("p", "a" * 16, "b" * 4)
 
 
+class BosAddingTokenizer(CharacterTokenizer):
+    """Prepends a BOS token, id 0, unless asked not to, as Llama's does."""
+
+    def encode(self, text: str, add_special_tokens: bool = True) -> list[int]:
+        return [0] * add_special_tokens + super().encode(text)
+
+    def decode(self, token_ids: list[int]) -> str:
+        return "".join(
+            "<s>" if token_id == 0 else chr(token_id - 1 + 97) for token_id in token_ids
+        )
+
+
+def test_truncated_pairwise_text_keeps_bos_out_of_the_responses():
+    marker_length = len(pairwise_text("p", "", ""))
+    truncated_text = truncated_pairwise_text(
+        "p",
+        "a" * 50,
+        "b" * 50,
+        BosAddingTokenizer(),  # pyright: ignore[reportArgumentType]
+        # The scored text carries one BOS token
+        marker_length + 1 + 20,
+    )
+    assert truncated_text == pairwise_text("p", "a" * 10, "b" * 10)
+
+
+def test_a_tokenizer_without_a_pad_token_pads_with_eos():
+    model = PairwisePreferenceModel("tiny", 64, None)
+    assert model.tokenizer.pad_token == CharacterTokenizer.eos_token
+
+
 @pytest.mark.parametrize(
     "model_class", [PairwisePreferenceModel, BradleyTerryRewardModel]
 )
-def test_reward_models_return_one_logit_per_criterion(model_class):
-    model = model_class("tiny", ["x", "y"], 64, None)
+def test_reward_models_return_one_logit_per_pair(model_class):
+    model = model_class("tiny", 64, None)
     logits = model.batch_logits(tiny_batch(), "cpu")  # pyright: ignore[reportArgumentType]
-    assert logits.shape == (2, 2)
+    assert logits.shape == (2,)
     model.compute_loss(tiny_batch(), "cpu").backward()  # pyright: ignore[reportArgumentType]
 
 
 def test_bradley_terry_logits_are_antisymmetric_in_presentation_order():
-    model = BradleyTerryRewardModel("tiny", ["x", "y"], 64, None).eval()
+    model = BradleyTerryRewardModel("tiny", 64, None).eval()
     batch = tiny_batch()
     swapped_batch = batch | {
         "first_response": batch["second_response"],
@@ -167,7 +190,7 @@ def test_bradley_terry_logits_are_antisymmetric_in_presentation_order():
 
 
 def test_lora_freezes_backbone_and_unwraps_nested_decoder():
-    model = PairwisePreferenceModel("nested", ["x", "y"], 64, lora_rank=4)
+    model = PairwisePreferenceModel("nested", 64, lora_rank=4)
     trainable_names = set(trainable_state_dict(model))
     assert trainable_names
     assert all("lora_" in name or name.startswith("head.") for name in trainable_names)
@@ -178,13 +201,13 @@ def test_lora_freezes_backbone_and_unwraps_nested_decoder():
 
 @pytest.mark.parametrize("lora_rank", [None, 4])
 def test_save_and_load_round_trip(tmp_path, lora_rank):
-    model = PairwisePreferenceModel("tiny", ["x", "y"], 64, lora_rank)
+    model = PairwisePreferenceModel("tiny", 64, lora_rank)
     with torch.no_grad():
         for parameter in trainable_state_dict(model).values():
             parameter.add_(0.5)
     checkpoint_path = tmp_path / "model.pt"
     save_reward_model(model, checkpoint_path)
-    loaded_model = load_reward_model(checkpoint_path, "cpu")
+    loaded_model = load_reward_model(checkpoint_path, Placement("cpu"))
     assert isinstance(loaded_model, PairwisePreferenceModel)
     assert loaded_model.lora_rank == lora_rank
     for name, tensor in trainable_state_dict(loaded_model).items():

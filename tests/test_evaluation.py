@@ -6,17 +6,12 @@ from blackwell_ita.evaluation import (
     BASELINES,
     MAIN_METHODS,
     METHOD_TARGETS,
-    METHOD_WELFARES,
     REGRET_SCALES,
     WELFARE_METHODS,
     WELFARES,
     accuracy,
-    amplified_error,
     blackwell_loss,
     bootstrap_summary,
-    budget_sweep,
-    deployed_policy,
-    error_sweep,
     kind_subsets,
     method_results,
     model_error,
@@ -24,16 +19,23 @@ from blackwell_ita.evaluation import (
     paired_gaps,
     pool_size_results,
     robust_welfare,
-    sampling_results,
     selection_policies,
     targeting_results,
     welfare_optima,
 )
 from blackwell_ita.scoring import rewards_to_preferences
-from blackwell_ita.selection import blackwell_winner, robust_nash_winner
+from blackwell_ita.selection import blackwell_winner
 
 WHOLE_GROUP = [(0, 1, 2, 3)]
 PAIRS = [(0, 1), (0, 2), (0, 3), (1, 2), (1, 3), (2, 3)]
+# The welfare each method optimises when it selects on the gold
+METHOD_WELFARES = {
+    "blackwell": "egalitarian",
+    "scalarised_nash": "utilitarian",
+    "blackwell_nash": "nash",
+    "robust_nash": "nash",
+    "budgeted_nash": "nash",
+}
 
 
 def random_tensor(seed: int, group_count: int = 3, size: int = 5) -> np.ndarray:
@@ -148,69 +150,10 @@ def test_method_results_pair_selection_ignores_the_other_participants():
     )
 
 
-def test_model_error_and_amplified_error():
+def test_model_error_is_zero_only_against_itself():
     gold = random_tensor(1)
-    selector = random_tensor(2)
     assert model_error(gold, gold).tolist() == [0.0, 0.0, 0.0]
-    assert amplified_error(gold, selector, 1.0) == pytest.approx(selector)
-    amplified = amplified_error(gold, selector, 4.0)
-    assert amplified.min() >= 0.0 and amplified.max() <= 1.0
-    assert amplified + amplified.swapaxes(1, 2) == pytest.approx(
-        np.ones_like(amplified)
-    )
-    assert (model_error(amplified, gold) >= model_error(selector, gold) - 1e-9).all()
-
-
-def test_error_sweep_records_the_factor_and_its_model_error():
-    groups, selector_tensors, gold_tensors = evaluation_inputs()
-    sweep = error_sweep(groups, selector_tensors, gold_tensors, [0.0, 2.0])
-    assert set(sweep["factor"]) == {0.0, 2.0}
-    assert set(sweep["group_size"]) == {4}
-    assert (sweep.loc[sweep["factor"] == 0.0, "model_error"] < 1e-12).all()
-    assert sweep.loc[sweep["factor"] == 2.0, "model_error"].min() > 0.0
-
-
-def test_budget_sweep_starts_from_the_level_free_programme():
-    groups, selector_tensors, gold_tensors = evaluation_inputs()
-    sweep = budget_sweep(groups, selector_tensors, gold_tensors, [0.0, 2.0])
-    assert sweep.columns.tolist() == [
-        "question_id",
-        "budget_factor",
-        "model_error",
-        "nash_regret",
-    ]
-    assert len(sweep) == 4
-    for question_id in ["q1", "q2"]:
-        level_free = robust_welfare(
-            robust_nash_winner(selector_tensors[question_id]), gold_tensors[question_id]
-        )["nash"]
-        zero_budget = sweep[
-            (sweep["question_id"] == question_id) & (sweep["budget_factor"] == 0.0)
-        ]["nash_regret"].iloc[0]  # pyright: ignore[reportAttributeAccessIssue]
-        optimum = welfare_optima(gold_tensors[question_id])["nash"]
-        assert zero_budget == pytest.approx(optimum - level_free, abs=1e-4)
-
-
-def test_deployed_policy_puts_mass_on_a_dominant_candidate_when_it_is_drawn():
-    tensor = rewards_to_preferences(np.array([[5.0, 0.0, 0.0], [5.0, 0.0, 0.0]]))
-    deployed = deployed_policy(
-        tensor, 2, 50, blackwell_winner, np.random.default_rng(0)
-    )
-    replay = np.random.default_rng(0)
-    drawn_pools = [replay.integers(3, size=2) for _ in range(50)]
-    assert deployed[0] == pytest.approx(np.mean([0 in pool for pool in drawn_pools]))
-    assert deployed.sum() == pytest.approx(1.0)
-
-
-def test_sampling_results_cover_every_pool_size_and_target():
-    groups, _, gold_tensors = evaluation_inputs()
-    sampling = sampling_results(groups, gold_tensors, [1, 4], draw_count=3)
-    assert len(sampling) == 2 * 2 * 3
-    assert set(sampling["target"]) == {"orthant", "half_space", "nash"}
-    assert (sampling["regret"] > -1e-6).all()
-    # A pool of 200 draws holds all six candidates, so the pool game is the full game
-    exhausted = sampling_results(groups, gold_tensors, [200], draw_count=1)
-    assert exhausted["regret"].abs().max() < 1e-4
+    assert (model_error(random_tensor(2), gold) > 0.0).all()
 
 
 def test_bootstrap_summary_brackets_each_group_mean():

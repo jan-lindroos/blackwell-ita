@@ -1,4 +1,5 @@
-import math
+"""Preference pairs as datasets, and the batches that train and evaluate on them."""
+
 from collections.abc import Iterator
 from typing import TypedDict
 
@@ -7,41 +8,14 @@ import pandas as pd
 import torch
 from torch.utils.data import DataLoader, Dataset, default_collate
 
-SPLIT_FRACTIONS = {"train": 0.7, "validation": 0.15, "test": 0.15}
-
-
-def assign_prompt_splits(
-    pairs: pd.DataFrame, group_column: str = "prompt", seed: int = 1810
-) -> pd.DataFrame:
-    """Label every pair train, validation or test by ``group_column``, 70/15/15."""
-    # Several pairs share a prompt, so a row-level split would leak
-    shuffled_prompts = (
-        pairs[group_column]
-        .drop_duplicates()
-        .sample(frac=1.0, random_state=seed)
-        .tolist()
-    )
-    train_count = round(len(shuffled_prompts) * SPLIT_FRACTIONS["train"])
-    validation_count = round(len(shuffled_prompts) * SPLIT_FRACTIONS["validation"])
-    split_by_prompt = {
-        prompt: "train"
-        if position < train_count
-        else "validation"
-        if position < train_count + validation_count
-        else "test"
-        for position, prompt in enumerate(shuffled_prompts)
-    }
-    return pairs.assign(split=pairs[group_column].map(split_by_prompt))  # pyright: ignore[reportArgumentType]
-
 
 class Example(TypedDict):
-    """A preference pair with per-criterion targets and a validity mask."""
+    """A preference pair with the probability that the first response wins."""
 
     prompt: str
     first_response: str
     second_response: str
     target: torch.Tensor
-    mask: torch.Tensor
 
 
 class Batch(TypedDict):
@@ -51,33 +25,22 @@ class Batch(TypedDict):
     first_response: list[str]
     second_response: list[str]
     target: torch.Tensor
-    mask: torch.Tensor
 
 
 class PreferencePairDataset(Dataset):
     """Preference pairs from a dataframe, optionally augmented by order swaps."""
 
-    def __init__(
-        self,
-        pairs: pd.DataFrame,
-        criteria: list[str],
-        augment_presentation_order: bool,
-    ) -> None:
-        """Build examples, masking missing targets and optionally swapping order."""
+    def __init__(self, pairs: pd.DataFrame, augment_presentation_order: bool) -> None:
+        """Build examples from the ``preference`` column, optionally swapping order."""
         self.examples: list[Example] = []
         for _, pair_row in pairs.iterrows():
-            targets = torch.tensor(
-                [pair_row[criterion] for criterion in criteria], dtype=torch.float32
-            )
-            mask = torch.isfinite(targets).float()
-            targets = torch.nan_to_num(targets)
+            target = torch.tensor(pair_row["preference"], dtype=torch.float32)
             self.examples.append(
                 {  # pyright: ignore[reportArgumentType]
                     "prompt": pair_row["prompt"],
                     "first_response": pair_row["response_a"],
                     "second_response": pair_row["response_b"],
-                    "target": targets,
-                    "mask": mask,
+                    "target": target,
                 }
             )
             if augment_presentation_order:
@@ -86,8 +49,7 @@ class PreferencePairDataset(Dataset):
                         "prompt": pair_row["prompt"],
                         "first_response": pair_row["response_b"],
                         "second_response": pair_row["response_a"],
-                        "target": (1.0 - targets) * mask,
-                        "mask": mask,
+                        "target": 1.0 - target,
                     }
                 )
 
@@ -141,18 +103,49 @@ def training_batches(
     """Endless length-grouped training batches, starting at ``start_step``.
 
     Epoch ``e`` uses seed ``seed + e``, so a resumed run sees exactly the
-    batches an uninterrupted one would.
+    batches an uninterrupted one would. Every batch is full: the one short
+    batch an epoch can have is dropped, fewer than ``batch_size`` examples,
+    so a batch always splits evenly into micro-batches across GPUs.
     """
     lengths = [example_length(example) for example in dataset.examples]
-    batches_per_epoch = math.ceil(len(lengths) / batch_size)
-    epoch, position = divmod(start_step, batches_per_epoch)
+    epoch, position = divmod(start_step, full_batches_per_epoch(dataset, batch_size))
     while True:
-        for batch_indices in length_grouped_batches(lengths, batch_size, seed + epoch)[
-            position:
-        ]:
+        full_batches = [
+            batch_indices
+            for batch_indices in length_grouped_batches(
+                lengths, batch_size, seed + epoch
+            )
+            if len(batch_indices) == batch_size
+        ]
+        for batch_indices in full_batches[position:]:
             yield default_collate([dataset[index] for index in batch_indices])
         epoch += 1
         position = 0
+
+
+def full_batches_per_epoch(dataset: PreferencePairDataset, batch_size: int) -> int:
+    """Optimizer steps in an epoch of ``training_batches``."""
+    batch_count = len(dataset) // batch_size
+    if batch_count == 0:
+        raise ValueError(f"{len(dataset)} examples fill no batch of {batch_size}")
+    return batch_count
+
+
+def split_batch(batch: Batch, part_count: int) -> list[Batch]:
+    """``batch`` cut into ``part_count`` equal consecutive micro-batches."""
+    example_count = len(batch["target"])
+    if example_count % part_count:
+        raise ValueError(f"a batch of {example_count} does not split {part_count} ways")
+    part_size = example_count // part_count
+    return [
+        {
+            "prompt": batch["prompt"][start : start + part_size],
+            "first_response": batch["first_response"][start : start + part_size],
+            "second_response": batch["second_response"][start : start + part_size],
+            "target": batch["target"][start : start + part_size],
+        }
+        for start in range(0, example_count, part_size)
+    ]
 
 
 def longest_batch(dataset: PreferencePairDataset, batch_size: int) -> Batch:
@@ -187,29 +180,14 @@ def evaluation_loader(
     )
 
 
-def split_datasets(
-    pairs: pd.DataFrame, criteria: list[str]
-) -> dict[str, PreferencePairDataset]:
+def split_datasets(pairs: pd.DataFrame) -> dict[str, PreferencePairDataset]:
     """One dataset per split, only train order-swap augmented."""
-    split_names = set(pairs["split"])
-    assert split_names == set(SPLIT_FRACTIONS), split_names
+    split_names = {"train", "validation", "test"}
+    assert set(pairs["split"]) == split_names, set(pairs["split"])
     return {
         split_name: PreferencePairDataset(
             pairs[pairs["split"] == split_name],  # pyright: ignore[reportArgumentType]
-            criteria,
             augment_presentation_order=split_name == "train",
         )
-        for split_name in SPLIT_FRACTIONS
+        for split_name in split_names
     }
-
-
-def split_summary(pairs: pd.DataFrame, group_column: str = "prompt") -> pd.DataFrame:
-    """Group and pair counts per split."""
-    return (
-        pairs.groupby("split")
-        .agg(groups=(group_column, "nunique"), pairs=(group_column, "size"))
-        .assign(
-            group_fraction=lambda summary: summary["groups"] / summary["groups"].sum()
-        )
-        .reindex(list(SPLIT_FRACTIONS))
-    )

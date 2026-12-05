@@ -4,14 +4,16 @@ version = "0.1.0"
 description = "Multi-preference inference-time alignment via the Blackwell winner"
 requires-python = ">=3.13"
 dependencies = [
-    "altair>=6.3.0",
+    # device_map, which splits the Gemma gold over several GPUs
+    "accelerate",
     "anthropic>=1.15.0",
     "cvxpy>=1.9.3",
     "huggingface-hub",
-    "marimo>=0.23.16",
     "pandas",
     "peft",
     "pyarrow",
+    # rob.py's cutting-plane master problem and KL terms
+    "scipy",
     "torch",
     "tqdm",
     # 5.15 predates torch 2.13 and its Qwen3 modeling file fails to import
@@ -20,13 +22,17 @@ dependencies = [
     "wandb",
 ]
 
+[project.scripts]
+blackwell-ita = "blackwell_ita.cli:main"
+
 [build-system]
 requires = ["uv_build>=0.9,<0.12"]
 build-backend = "uv_build"
 
-# PSC Bridges-2 H100 nodes run driver 560 (CUDA <= 12.6); the default PyPI
-# torch is a CUDA-13 build that cannot initialize there. Pull torch from the
-# cu126 wheel index on Linux instead; macOS keeps the PyPI build.
+# Cluster drivers lag: Sulis's driver is undocumented (a smoke job's log
+# prints it), and the default PyPI torch is a CUDA-13 build that cannot
+# initialize on an older one. Pull torch from the cu126 wheel index on Linux
+# instead; macOS keeps the PyPI build.
 [tool.uv.sources]
 torch = [
     { index = "pytorch-cu126", marker = "sys_platform == 'linux'" },
@@ -47,19 +53,9 @@ dev = [
 [tool.ruff.lint]
 extend-select = ["I"]
 
-[tool.ruff.lint.per-file-ignores]
-# A marimo cell's trailing bare expression is its rendered output, and the
-# serialised cell format can end with a bare return
-"notebooks/*" = ["B018", "PLR1711"]
-
 [tool.basedpyright]
 typeCheckingMode = "standard"
 exclude = ["**/node_modules", "**/__pycache__", "**/.*"]
-
-[[tool.basedpyright.executionEnvironments]]
-# A marimo cell's trailing bare expression is its rendered output
-root = "notebooks"
-reportUnusedExpression = "none"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

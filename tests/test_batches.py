@@ -1,51 +1,18 @@
 from itertools import islice
 
 import pandas as pd
+import pytest
+import torch
 
-from blackwell_ita.data import (
+from blackwell_ita.batches import (
     PreferencePairDataset,
-    assign_prompt_splits,
     evaluation_loader,
     length_grouped_batches,
     longest_batch,
+    split_batch,
     split_datasets,
     training_batches,
 )
-
-
-def many_prompt_pairs(prompt_count: int) -> pd.DataFrame:
-    """Two pairs per prompt with a single criterion column."""
-    return pd.DataFrame(
-        {
-            "prompt": [f"prompt {index // 2}" for index in range(2 * prompt_count)],
-            "response_a": "a",
-            "response_b": "b",
-            "overall": 1.0,
-        }
-    )
-
-
-def test_assign_prompt_splits_is_seventy_fifteen_fifteen_by_prompt():
-    split_pairs = assign_prompt_splits(many_prompt_pairs(200))
-    prompts_per_split = split_pairs.groupby("split")["prompt"].nunique()
-    assert prompts_per_split.to_dict() == {"train": 140, "validation": 30, "test": 30}
-    assert split_pairs.groupby("prompt")["split"].nunique().max() == 1
-    assert split_pairs.equals(assign_prompt_splits(many_prompt_pairs(200)))
-
-
-def test_dataset_masks_missing_targets():
-    pairs = pd.DataFrame(
-        {
-            "prompt": ["p"],
-            "response_a": ["a"],
-            "response_b": ["b"],
-            "x": [1.0],
-            "y": [float("nan")],
-        }
-    )
-    example = PreferencePairDataset(pairs, ["x", "y"], False)[0]
-    assert example["target"].tolist() == [1.0, 0.0]
-    assert example["mask"].tolist() == [1.0, 0.0]
 
 
 def test_dataset_augmentation_swaps_responses_and_flips_targets():
@@ -54,22 +21,29 @@ def test_dataset_augmentation_swaps_responses_and_flips_targets():
             "prompt": ["p"],
             "response_a": ["a"],
             "response_b": ["b"],
-            "x": [0.75],
-            "y": [float("nan")],
+            "preference": [0.75],
         }
     )
-    dataset = PreferencePairDataset(pairs, ["x", "y"], True)
+    dataset = PreferencePairDataset(pairs, True)
     assert len(dataset) == 2
+    assert dataset[0]["target"].item() == 0.75
     swapped_example = dataset[1]
     assert swapped_example["first_response"] == "b"
     assert swapped_example["second_response"] == "a"
-    assert swapped_example["target"].tolist() == [0.25, 0.0]
-    assert swapped_example["mask"].tolist() == [1.0, 0.0]
+    assert swapped_example["target"].item() == 0.25
 
 
 def test_split_datasets_augment_only_train():
-    split_pairs = assign_prompt_splits(many_prompt_pairs(20))
-    datasets_by_split = split_datasets(split_pairs, ["overall"])
+    split_pairs = pd.DataFrame(
+        {
+            "split": ["train"] * 3 + ["validation"] * 2 + ["test"],
+            "prompt": "p",
+            "response_a": "a",
+            "response_b": "b",
+            "preference": 1.0,
+        }
+    )
+    datasets_by_split = split_datasets(split_pairs)
     for split_name, dataset in datasets_by_split.items():
         pair_count = int((split_pairs["split"] == split_name).sum())
         expected_count = 2 * pair_count if split_name == "train" else pair_count
@@ -95,10 +69,10 @@ def length_dataset(example_count: int) -> PreferencePairDataset:
             "prompt": ["p" * (index + 1) for index in range(example_count)],
             "response_a": "a",
             "response_b": "b",
-            "overall": 1.0,
+            "preference": 1.0,
         }
     )
-    return PreferencePairDataset(pairs, ["overall"], augment_presentation_order=False)
+    return PreferencePairDataset(pairs, augment_presentation_order=False)
 
 
 def test_training_batches_resume_exactly_where_an_uninterrupted_run_would_be():
@@ -110,11 +84,24 @@ def test_training_batches_resume_exactly_where_an_uninterrupted_run_would_be():
         batch["prompt"] for batch in islice(training_batches(dataset, 3, 0, 4), 5)
     ]
     assert resumed_prompts == uninterrupted_prompts[4:]
-    # Three batches per epoch, and each epoch reshuffles
-    first_epoch = sorted(
-        prompt for batch in uninterrupted_prompts[:3] for prompt in batch
-    )
-    assert first_epoch == sorted(dataset[index]["prompt"] for index in range(7))
+    # Two full batches per epoch, the seventh example left out
+    assert all(len(prompts) == 3 for prompts in uninterrupted_prompts)
+    first_epoch = {prompt for batch in uninterrupted_prompts[:2] for prompt in batch}
+    assert len(first_epoch) == 6
+
+
+def test_split_batch_cuts_equal_consecutive_micro_batches():
+    batch = {
+        "prompt": ["a", "b", "c", "d"],
+        "first_response": ["e", "f", "g", "h"],
+        "second_response": ["i", "j", "k", "l"],
+        "target": torch.tensor([0.0, 0.25, 0.5, 1.0]),
+    }
+    first, second = split_batch(batch, 2)  # pyright: ignore[reportArgumentType]
+    assert first["prompt"] == ["a", "b"] and second["second_response"] == ["k", "l"]
+    assert second["target"].tolist() == [0.5, 1.0]
+    with pytest.raises(ValueError):
+        split_batch(batch, 3)  # pyright: ignore[reportArgumentType]
 
 
 def test_longest_batch_and_evaluation_loader_order_by_length():
